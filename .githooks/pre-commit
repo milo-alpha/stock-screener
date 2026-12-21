@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Neon guards: data/ and outputs/ live inside the project folder (self-contained,
+# transplantable) but must never enter git history.
+# Reject a commit if any staged file is:
+#   - under data/ or outputs/, or
+#   - larger than 5 MiB (staged blob size).
+# Enable with: git config core.hooksPath .githooks   (see docs/git-guards.md)
+set -eu
+
+MAX_BYTES=5242880 # 5 MiB
+
+# NUL-delimited staged paths (added/copied/modified/renamed; deletions excluded).
+git diff --cached --name-only -z --diff-filter=ACMR |
+while IFS= read -r -d '' path; do
+    case "$path" in
+        data/*|outputs/*)
+            echo "pre-commit: refusing to commit '$path' — data/ and outputs/ are gitignored runtime/generated state, never commit them." >&2
+            exit 1
+            ;;
+    esac
+    # Size of the staged blob, not the working-tree file.
+    size=$(git cat-file -s ":$path" 2>/dev/null || echo 0)
+    if [ "$size" -gt "$MAX_BYTES" ]; then
+        echo "pre-commit: refusing to commit '$path' — staged blob is $size bytes (> 5 MiB limit)." >&2
+        echo "pre-commit: large/generated files belong in data/ or outputs/ (gitignored), not in history." >&2
+        exit 1
+    fi
+done
+# Note: the while loop runs in a subshell due to the pipe; its exit status is
+# the pipeline's exit status, so a rejection above fails the hook.
