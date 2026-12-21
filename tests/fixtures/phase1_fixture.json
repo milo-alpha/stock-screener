@@ -1,0 +1,95 @@
+{
+  "asOf": "2026-12-15",
+  "evidenceCutoffAt": "2026-12-15T18:00:00-05:00",
+  "rs_case": {
+    "closes_needed": 253,
+    "quarter_returns": [
+      0.12,
+      -0.03,
+      0.08,
+      0.05
+    ],
+    "expected_raw": 0.068,
+    "pool_size": 101,
+    "rank_ascending": 81,
+    "expected_percentile": 80.0,
+    "expected_rating": 79
+  },
+  "base_high_cases": [
+    {
+      "name": "first_breakout_volume_ok",
+      "B_t": true,
+      "B_t_1": false,
+      "volume_ratio": 1.5,
+      "expected": "pass"
+    },
+    {
+      "name": "consecutive_high_day2",
+      "B_t": true,
+      "B_t_1": true,
+      "volume_ratio": 1.5,
+      "expected": "fail"
+    },
+    {
+      "name": "first_breakout_missing_volume",
+      "B_t": true,
+      "B_t_1": false,
+      "volume_ratio": null,
+      "expected": "unknown"
+    },
+    {
+      "name": "not_first_missing_volume",
+      "B_t": true,
+      "B_t_1": true,
+      "volume_ratio": null,
+      "expected": "fail"
+    },
+    {
+      "name": "equal_to_pivot",
+      "B_t": false,
+      "B_t_1": false,
+      "volume_ratio": 2.0,
+      "expected": "fail"
+    }
+  ],
+  "edgar_cases": [
+    {
+      "name": "comparable_quarter_disclosed",
+      "expected": "use_disclosed"
+    },
+    {
+      "name": "annual_plus_3q_only",
+      "expected": "unknown"
+    },
+    {
+      "name": "restatement_after_cutoff",
+      "expected": "use_pre_cutoff_version"
+    }
+  ],
+  "can_slim_grouping": [
+    {
+      "rules": {
+        "C": "pass",
+        "A": "pass",
+        "N": "pass",
+        "S": "pass",
+        "L": "pass",
+        "I": "unknown",
+        "M": "pass"
+      },
+      "expected_label": "可評估項全通過；I 待補"
+    },
+    {
+      "rules": {
+        "C": "unknown",
+        "A": "pass",
+        "N": "pass",
+        "S": "pass",
+        "L": "pass",
+        "I": "unknown",
+        "M": "pass"
+      },
+      "expected_label": "待補證據：C、I"
+    }
+  ]
+}

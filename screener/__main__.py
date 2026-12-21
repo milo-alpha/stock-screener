@@ -1,0 +1,353 @@
+import argparse, json
+from datetime import date
+from pathlib import Path
+from .scan import run_scan, render_markdown
+from . import sentiment_fetch as SENT
+
+def main():
+    ap = argparse.ArgumentParser(prog="screener")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sc = sub.add_parser("scan")
+    sc.add_argument("--limit", type=int, default=None)
+    sc.add_argument("--offline", action="store_true")
+    sc.add_argument("--out-dir",
+                    default=str(Path(__file__).resolve().parent.parent / "outputs"),
+                    help="report output dir (default: <project>/outputs)")
+    sc.add_argument("--suffix", default="", help="e.g. _enriched")
+    sc.add_argument("--publish-release", action="store_true",
+                    help="Phase 2: attach stable securityIds and atomically "
+                         "publish this scan as the current release")
+    fb = sub.add_parser("fetch-bundle",
+                        help="fetch CNN+FRED into immutable data/bundles/<ts>/")
+    fb.add_argument("--input-start", default=SENT.FRED_INPUT_START)
+    hd = sub.add_parser("holders",
+                        help="read Yahoo holders cache (H4: never fetches, never enqueues)")
+    hd.add_argument("symbols", nargs="+")
+    hw = sub.add_parser("holders-worker",
+                        help="run gated Yahoo holders jobs (Phase 1 containment)")
+    hw.add_argument("--once", action="store_true",
+                    help="process at most one job (default: drain due jobs)")
+    hs = sub.add_parser("holders-schedule",
+                        help="H4 scheduler-only Yahoo sweep over a cycle")
+    hs.add_argument("symbols", nargs="*",
+                    help="symbols (default: whole registry universe)")
+    hs.add_argument("--cycle-days", type=float, default=7.0)
+    hs.add_argument("--force", action="store_true")
+    bp = sub.add_parser("sec13f-backfill-plan",
+                        help="H2 eight-quarter 13F backfill plan")
+    bp.add_argument("--latest-period", default=None)
+    bp.add_argument("--quarters", type=int, default=8)
+    rc = sub.add_parser("sec13f-reconcile",
+                        help="H2 reconcile ledger vs bulk ZIP inventory")
+    rc.add_argument("zip")
+    rc.add_argument("--period", required=True)
+    dn = sub.add_parser("holdings-denominators",
+                        help="H3 four denominators + QoQ comparisons")
+    dn.add_argument("--period", default=None)
+    dn.add_argument("--prior-period", default=None)
+    dn.add_argument("--cutoff", default=None)
+    sub.add_parser("holdings-drills", help="H5 recovery/load drills")
+    fg = sub.add_parser("fear-greed",
+                        help="read CNN Fear & Greed envelope (never fetches inline)")
+    fw = sub.add_parser("fear-greed-worker",
+                        help="run gated CNN poll jobs (Phase 3)")
+    fw.add_argument("--once", action="store_true")
+    rl = sub.add_parser("releases", help="list retained releases + pointer")
+    rb = sub.add_parser("release-rollback", help="roll pointer back")
+    rb.add_argument("release_id", nargs="?", default=None)
+    ss = sub.add_parser("securities-sync",
+                        help="sync stable security IDs from cached universe")
+    sub.add_parser("edgar-stats",
+                   help="Phase 4 EDGAR ledger/archive counts")
+    si = sub.add_parser(
+        "sec13f-ingest",
+        help="ingest SEC 13F bulk ZIP(s) into EdgarArchive "
+             "(universe-CUSIP-scoped normalized rows, raw ZIP archived)")
+    si.add_argument("zips", nargs="+")
+    si.add_argument("--period", action="append", required=True,
+                    help="report period YYYY-MM-DD (repeatable)")
+    si.add_argument("--mapping", default=None,
+                    help="panel sec13f-data.json (CUSIP scope + "
+                         "historical CUSIP sync)")
+    si.add_argument("--all-cusips", action="store_true",
+                    help="H0 market-wide: normalize every CUSIP "
+                         "(~3.8-4.2M rows/window); combine with "
+                         "--mapping for historical-CUSIP sync")
+    sa = sub.add_parser(
+        "sec13f-aggregate",
+        help="H1: per-CUSIP 13F manager/panel aggregate, whole market")
+    sa.add_argument("--period", default=None,
+                    help="report period YYYY-MM-DD (default latest)")
+    sa.add_argument("--prior-period", default=None)
+    sa.add_argument("--cutoff", default=None,
+                    help="evidence cutoff (default latest filed_at)")
+    fd = sub.add_parser("fundamentals",
+                        help="read precomputed XBRL fundamentals envelope")
+    fd.add_argument("cik", type=int)
+    sub.add_parser("fundamentals-worker",
+                   help="Phase 5: recompute dirty fundamentals views")
+    ft = sub.add_parser("features",
+                        help="Phase 6: pinned descriptive features for "
+                             "tickers/securityIds (never fetches)")
+    ft.add_argument("symbols", nargs="+")
+    ft.add_argument("--cutoff", default=None)
+    isy = sub.add_parser("identifiers-sync",
+                         help="sync CUSIP/FIGI identifiers from JSON "
+                              "{ticker:{cusip,figi}} (13F mapping)")
+    isy.add_argument("file")
+    api = sub.add_parser("api", help="Phase 7: dispatch one API v1 GET")
+    api.add_argument("path")
+    aps = sub.add_parser("api-serve", help="Phase 7: serve API v1 (WSGI)")
+    aps.add_argument("--host", default="127.0.0.1")
+    aps.add_argument("--port", type=int, default=8765)
+    shc = sub.add_parser("shadow-compare",
+                         help="Phase 7: diff v1 rows vs legacy payload JSON")
+    shc.add_argument("file", nargs="?", default=None)
+    arb = sub.add_parser("api-rollback",
+                         help="Phase 7: roll release pointer back")
+    arb.add_argument("release_id", nargs="?", default=None)
+    args = ap.parse_args()
+    if args.cmd in ("features", "identifiers-sync", "api", "api-serve",
+                    "shadow-compare", "api-rollback"):
+        from .storage import SecurityRegistry, connect
+        from .storage.clock import system_clock
+        conn = connect()
+        if args.cmd == "identifiers-sync":
+            raw = json.loads(Path(args.file).read_text())
+            items = raw.items() if isinstance(raw, dict) else (
+                (r["symbol"], r) for r in raw)
+            registry = SecurityRegistry(conn, system_clock)
+            constituents, skipped = [], []
+            for ticker, ids in items:
+                if registry.by_ticker(ticker) is None:
+                    skipped.append(ticker)
+                    continue
+                constituents.append({"symbol": ticker,
+                                     "cusip": ids.get("cusip"),
+                                     "figi": ids.get("figi")})
+            synced = registry.sync(constituents) if constituents else {}
+            print(json.dumps({"synced": len(synced),
+                              "skippedUnknownTicker": skipped},
+                             ensure_ascii=False))
+            return
+        if args.cmd == "features":
+            from .features import PinnedFeatureEngine
+            engine = PinnedFeatureEngine(conn, system_clock)
+            registry = SecurityRegistry(conn, system_clock)
+            for ident in args.symbols:
+                sid = ident if registry.get(ident) else \
+                    registry.by_ticker(ident)
+                print(json.dumps(
+                    {"ident": ident, "securityId": sid,
+                     "features": engine.compute_one(
+                         sid, cutoff=args.cutoff) if sid else None},
+                    ensure_ascii=False))
+            return
+        from .api_v1 import ApiV1, make_wsgi
+        api = ApiV1(conn, system_clock)
+        if args.cmd == "api":
+            from urllib.parse import parse_qs, urlsplit
+            parts = urlsplit(args.path)
+            status, headers, body = api.handle(
+                "GET", parts.path, parse_qs(parts.query))
+            print(json.dumps({"status": status, "headers": headers,
+                              "body": body}, ensure_ascii=False))
+        elif args.cmd == "api-serve":
+            from wsgiref.simple_server import make_server
+            print(json.dumps({"serving": f"http://{args.host}:{args.port}",
+                              "flag": api.flag}), flush=True)
+            make_server(args.host, args.port, make_wsgi(api)).serve_forever()
+        elif args.cmd == "shadow-compare":
+            legacy = json.loads(Path(args.file).read_text()) \
+                if args.file else None
+            print(json.dumps(api.shadow_compare(legacy),
+                             ensure_ascii=False))
+        else:
+            print(json.dumps(api.rollback(args.release_id),
+                             ensure_ascii=False))
+        return
+    if args.cmd in ("edgar-stats", "fundamentals", "fundamentals-worker",
+                    "sec13f-ingest", "sec13f-aggregate"):
+        from .storage import connect
+        from .storage.clock import system_clock
+        conn = connect()
+        if args.cmd == "sec13f-ingest":
+            from .sec13f_bulk import (ingest_bulk_zip,
+                                      load_mapping_cusips,
+                                      sync_historical_cusips)
+            from .storage import SecurityRegistry
+            cusips, per_ticker = (None, {})
+            if args.mapping:
+                cusips, per_ticker = load_mapping_cusips(args.mapping)
+                if args.all_cusips:
+                    cusips = None  # market-wide; mapping = history sync
+            elif not args.all_cusips:
+                ap.error("sec13f-ingest needs --mapping or --all-cusips")
+            for z in args.zips:
+                print(json.dumps(
+                    ingest_bulk_zip(conn, system_clock, z, args.period,
+                                    cusips=cusips), ensure_ascii=False))
+            if per_ticker and len(args.period) >= 2:
+                added = sync_historical_cusips(
+                    conn, system_clock, per_ticker,
+                    SecurityRegistry(conn, system_clock),
+                    valid_from=min(args.period),
+                    valid_to=max(args.period))
+                print(json.dumps({"historicalCusipsSynced": added},
+                                 ensure_ascii=False))
+            return
+        if args.cmd == "sec13f-aggregate":
+            from .sec13f_bulk import aggregate_cusips
+            print(json.dumps(
+                aggregate_cusips(conn, system_clock, period=args.period,
+                                 prior_period=args.prior_period,
+                                 cutoff=args.cutoff),
+                ensure_ascii=False))
+            return
+        if args.cmd == "edgar-stats":
+            from .edgar_archive import EdgarArchive
+            print(json.dumps(EdgarArchive(conn, system_clock).stats(),
+                             ensure_ascii=False))
+        else:
+            from .fundamentals_xbrl import FundamentalsStore
+            store = FundamentalsStore(conn, system_clock)
+            print(json.dumps(
+                store.read(args.cik) if args.cmd == "fundamentals"
+                else store.process_dirty(), ensure_ascii=False))
+        return
+    if args.cmd in ("fear-greed", "fear-greed-worker", "releases",
+                    "release-rollback", "securities-sync"):
+        from .storage import ReleaseStore, SecurityRegistry, connect
+        from .storage.clock import system_clock
+        conn = connect()
+        if args.cmd.startswith("fear-greed"):
+            from .providers.cnn_fear_greed import FearGreedService
+            svc = FearGreedService(conn, system_clock)
+            if args.cmd == "fear-greed":
+                print(json.dumps(svc.read(), ensure_ascii=False))
+            else:
+                while True:
+                    res = svc.run_once()
+                    print(json.dumps(res, ensure_ascii=False))
+                    if args.once or res is None or res.get("status") in (
+                            "disabled", "gate_blocked", "rate_limited"):
+                        break
+        elif args.cmd == "securities-sync":
+            from . import data as D
+            snap = D.fetch_universe(offline=True)
+            ids = SecurityRegistry(conn, system_clock).sync(
+                snap["constituents"], D.fetch_ticker_cik(offline=True))
+            print(json.dumps({"synced": len(ids)}, ensure_ascii=False))
+        else:
+            store = ReleaseStore(conn, system_clock)
+            if args.cmd == "releases":
+                print(json.dumps({"current": store.current_id(),
+                                  "previous": store.previous_id(),
+                                  "releases": store.list()},
+                                 ensure_ascii=False))
+            else:
+                print(json.dumps(store.rollback(args.release_id),
+                                 ensure_ascii=False))
+        return
+    if args.cmd in ("sec13f-backfill-plan", "sec13f-reconcile",
+                    "holdings-denominators", "holdings-drills"):
+        from .storage import connect
+        from .storage.clock import system_clock
+        from . import institutional_ops as OPS
+        conn = connect()
+        if args.cmd == "sec13f-backfill-plan":
+            out = OPS.backfill_plan(conn, args.latest_period,
+                                    args.quarters)
+        elif args.cmd == "sec13f-reconcile":
+            out = OPS.reconcile(
+                conn, system_clock, args.period,
+                OPS.expected_accessions_from_zip(args.zip, args.period),
+                source=f"bulk-zip:{args.zip}")
+        elif args.cmd == "holdings-denominators":
+            out = OPS.denominators(conn, system_clock, args.period,
+                                   args.prior_period, args.cutoff)
+        else:
+            out = OPS.run_drills(conn, system_clock)
+        print(json.dumps(out, ensure_ascii=False))
+        return
+    if args.cmd in ("holders", "holders-worker", "holders-schedule"):
+        from .storage import connect
+        from .storage.clock import system_clock
+        from .providers.yahoo_holders import HoldersService
+        svc = HoldersService(connect(), system_clock)
+        if args.cmd == "holders":
+            for s in args.symbols:
+                print(json.dumps(svc.read(s), ensure_ascii=False))
+        elif args.cmd == "holders-schedule":
+            out = (svc.schedule(args.symbols, cycle_days=args.cycle_days,
+                                force=args.force) if args.symbols else
+                   svc.schedule_universe(cycle_days=args.cycle_days,
+                                         force=args.force))
+            print(json.dumps(out, ensure_ascii=False))
+        else:
+            while True:
+                res = svc.run_once()
+                print(json.dumps(res, ensure_ascii=False))
+                if args.once or res is None or res.get("status") in (
+                        "disabled", "gate_blocked", "rate_limited"):
+                    break
+        return
+    if args.cmd == "fetch-bundle":
+        b = SENT.create_input_bundle(input_start=args.input_start)
+        print(json.dumps({"bundleDir": b["bundleDir"],
+                          "cnnScore": b["cnn"].get("score"),
+                          "cnnRating": b["cnn"].get("rating"),
+                          "fredPoints": len(b["fred"]["points"]),
+                          "manifest": b["manifest"]}, ensure_ascii=False))
+        return
+    rep = run_scan(limit=args.limit, offline=args.offline,
+                   chart_dir=str(Path(args.out_dir) / "charts"))
+    out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
+    stamp = rep["asOf"] or date.today().isoformat()
+    md_path = out / f"phase1_scan_{stamp}{args.suffix}.md"
+    json_path = out / f"phase1_scan_{stamp}{args.suffix}.json"
+    md_path.write_text(render_markdown(rep))
+    json_path.write_text(json.dumps(rep, ensure_ascii=False, indent=1))
+    release_id = None
+    if args.publish_release:
+        from . import data as D
+        from .storage import ReleaseStore, SecurityRegistry, connect
+        from .storage.clock import system_clock
+        conn = connect()
+        ids = SecurityRegistry(conn, system_clock).sync(
+            rep["results"], D.fetch_ticker_cik(offline=args.offline))
+        for row in rep["results"]:
+            row["securityId"] = ids[row["symbol"]]
+        # Phase 6: pin descriptive 13F/Form 4 features at the scan
+        # evidence cutoff. Failure isolation: a filing-side incident
+        # makes features unavailable, never blocks the technical
+        # release (Sol invariant).
+        pinned = None
+        try:
+            from .features import FEATURE_VERSION, PinnedFeatureEngine
+            engine = PinnedFeatureEngine(conn, system_clock)
+            pinned = engine.pin(rep["results"],
+                                cutoff=rep.get("evidenceCutoffAt"))
+            rep["pinnedFeatures"] = {
+                "featureSetId": pinned["featureSetId"],
+                "version": FEATURE_VERSION,
+                "summary": pinned["summary"]}
+        except Exception as exc:
+            rep["pinnedFeatures"] = {
+                "status": "unavailable",
+                "error": f"{type(exc).__name__}: {exc}"}
+        manifest = ReleaseStore(conn, system_clock).publish(
+            rep, expected_count=len(rep["results"]),
+            inputs={"seriesSnapshotId": rep.get("seriesSnapshotId"),
+                    "featureSetId": (pinned or {}).get("featureSetId")})
+        release_id = manifest["releaseId"]
+        if pinned:
+            engine.bind_release(release_id, pinned["featureSetId"])
+        json_path.write_text(json.dumps(rep, ensure_ascii=False, indent=1))
+    print(json.dumps({"asOf": rep["asOf"], "counts": rep["counts"], "rs": rep["rs"],
+                      "releaseId": release_id,
+                      "unknownCounts": rep["unknownCounts"],
+                      "md": str(md_path), "json": str(json_path)}, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()

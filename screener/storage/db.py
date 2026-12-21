@@ -1,0 +1,385 @@
+"""SQLite connection + embedded migrations.
+
+Adaptive deviation from Neon's migrations/*.sql files: this engine has no
+migration runner or packaging step, so the DDL lives here as versioned
+constants applied idempotently. Same schema, fewer moving parts.
+"""
+import sqlite3
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+DEFAULT_DB = ROOT / "data" / "screener.db"
+
+MIGRATIONS = [
+    (8, """
+-- H2-H5 institutional holdings operations (2026-12-21): audit
+-- trails for reconciliation, Yahoo scheduler runs and drills.
+-- Jobs/provider gate/vendor cache already exist (Phase 0-1); these
+-- tables only record operator/scheduler evidence, never holdings.
+CREATE TABLE IF NOT EXISTS reconciliation_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    period_of_report TEXT NOT NULL,
+    source TEXT NOT NULL,
+    expected INTEGER NOT NULL,
+    actual INTEGER NOT NULL,
+    missing_json TEXT NOT NULL,
+    extra_json TEXT NOT NULL,
+    quarantined INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('complete','degraded')),
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS holders_schedule_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    cycle_days REAL NOT NULL,
+    symbols INTEGER NOT NULL,
+    enqueued INTEGER NOT NULL,
+    already_active INTEGER NOT NULL,
+    skipped INTEGER NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    detail_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS drill_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pass','fail')),
+    detail_json TEXT NOT NULL
+);
+"""),
+    (7, """
+-- Market-wide 13F (H0-H1, 2026-12-21): per-CUSIP aggregate over ALL
+-- CUSIPs in the bulk ZIPs, not just the 518-name universe. One row
+-- per (period, prior period, evidence cutoff, cusip): effective
+-- manager count (long SH, no options, shares>0 -- same scope as the
+-- pinned feature), comparable-panel counts and QoQ delta. Manager
+-- count is primary; reported share/value sums are deliberately not
+-- stored (outlier-polluted, measured 2026-12-19). Descriptive only:
+-- no CAN SLIM I pass is derived from this table.
+CREATE TABLE IF NOT EXISTS holdings_13f_cusip_agg (
+    period_of_report TEXT NOT NULL,
+    prior_period_of_report TEXT NOT NULL DEFAULT '',
+    cutoff_at REAL NOT NULL,
+    cusip TEXT NOT NULL,
+    figi TEXT,
+    manager_count INTEGER NOT NULL,
+    prior_manager_count INTEGER,
+    panel_manager_count INTEGER,
+    panel_prior_manager_count INTEGER,
+    panel_delta INTEGER,
+    managers_reported INTEGER NOT NULL,
+    prior_managers_reported INTEGER,
+    comparable_panel_managers INTEGER,
+    managers_quarantined INTEGER NOT NULL,
+    prior_managers_quarantined INTEGER,
+    holding_rows INTEGER NOT NULL,
+    prior_holding_rows INTEGER,
+    computed_at REAL NOT NULL,
+    PRIMARY KEY (period_of_report, prior_period_of_report,
+                 cutoff_at, cusip)
+);
+CREATE INDEX IF NOT EXISTS holdings_13f_cusip_agg_cusip
+    ON holdings_13f_cusip_agg(cusip, period_of_report);
+"""),
+    (6, """
+-- Bulk 13F ingest (2026-12-21): covering index for the distinct
+-- (cusip, figi, manager) panel query over ~2.5M universe rows.
+CREATE INDEX IF NOT EXISTS holdings_13f_panel
+    ON holdings_13f(accession, cusip, figi, manager_cik,
+                    share_type, put_call, shares);
+"""),
+    (5, """
+-- Phase 6: pinned descriptive features (13F QoQ / Form 4 90d).
+-- A feature set is immutable and content-addressed: same cutoff +
+-- config + evidence = same set id; a release binds to exactly one
+-- set, so a later filing never rewrites a published release's
+-- features. Outcomes are three-valued (pass/fail/unknown) and
+-- descriptive only -- they never open a CAN SLIM I pass.
+CREATE TABLE IF NOT EXISTS pinned_feature_sets (
+    feature_set_id TEXT PRIMARY KEY,
+    feature_version TEXT NOT NULL,
+    cutoff_at REAL NOT NULL,
+    config_json TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    computed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pinned_features (
+    feature_set_id TEXT NOT NULL
+        REFERENCES pinned_feature_sets(feature_set_id),
+    security_id TEXT NOT NULL,
+    symbol TEXT,
+    feature_key TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('pass','fail','unknown')),
+    reason TEXT,
+    value_json TEXT,
+    evidence_json TEXT NOT NULL,
+    coverage_json TEXT NOT NULL,
+    PRIMARY KEY (feature_set_id, security_id, feature_key)
+);
+CREATE TABLE IF NOT EXISTS pinned_feature_releases (
+    release_id TEXT PRIMARY KEY,
+    feature_set_id TEXT NOT NULL
+        REFERENCES pinned_feature_sets(feature_set_id),
+    pinned_at REAL NOT NULL
+);
+-- Phase 7: shadow-compare reports (v1 API vs legacy payload) and
+-- rollback audit. Rollback itself is a release-pointer swap.
+CREATE TABLE IF NOT EXISTS api_shadow_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    mode TEXT NOT NULL,
+    release_id TEXT,
+    summary_json TEXT NOT NULL,
+    diffs_json TEXT NOT NULL
+);
+"""),
+    (4, """
+-- Phase 4: EDGAR raw archive ledger + normalized 13F/Form 4 views.
+-- Raw bytes live content-addressed on disk (data/edgar_raw/<sha[:2]>/<sha>);
+-- this ledger is the accession-level index. A changed payload for a known
+-- accession is a new revision row, never an overwrite of history.
+CREATE TABLE IF NOT EXISTS edgar_filings (
+    accession TEXT PRIMARY KEY,
+    form TEXT NOT NULL,
+    filer_cik INTEGER,
+    issuer_cik INTEGER,
+    period_of_report TEXT,
+    filed_at REAL NOT NULL,
+    accepted_at REAL,
+    amendment_of TEXT,
+    amendment_type TEXT
+        CHECK (amendment_type IN ('restatement','adds_new_holdings','unknown')),
+    raw_sha256 TEXT,
+    source_url TEXT,
+    retrieved_at REAL,
+    parser_version TEXT,
+    parse_status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (parse_status IN ('pending','parsed','quarantined','failed')),
+    parse_error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS edgar_filings_form_filer
+    ON edgar_filings(form, filer_cik, period_of_report, filed_at);
+CREATE INDEX IF NOT EXISTS edgar_filings_issuer
+    ON edgar_filings(issuer_cik, form, filed_at);
+CREATE TABLE IF NOT EXISTS edgar_raw_revisions (
+    accession TEXT NOT NULL REFERENCES edgar_filings(accession),
+    sha256 TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    source_url TEXT,
+    retrieved_at REAL NOT NULL,
+    PRIMARY KEY (accession, sha256)
+);
+CREATE TABLE IF NOT EXISTS holdings_13f (
+    accession TEXT NOT NULL REFERENCES edgar_filings(accession),
+    manager_cik INTEGER NOT NULL,
+    period_of_report TEXT NOT NULL,
+    cusip TEXT,
+    figi TEXT,
+    issuer_name TEXT,
+    title_of_class TEXT,
+    value_usd REAL,
+    shares REAL,
+    share_type TEXT,
+    put_call TEXT,
+    discretion TEXT,
+    voting_sole REAL,
+    voting_shared REAL,
+    voting_none REAL
+);
+CREATE INDEX IF NOT EXISTS holdings_13f_cusip
+    ON holdings_13f(cusip, period_of_report);
+CREATE INDEX IF NOT EXISTS holdings_13f_accession ON holdings_13f(accession);
+CREATE TABLE IF NOT EXISTS form4_transactions (
+    accession TEXT NOT NULL REFERENCES edgar_filings(accession),
+    issuer_cik INTEGER,
+    issuer_ticker TEXT,
+    owner_cik INTEGER,
+    owner_name TEXT,
+    security_title TEXT,
+    transaction_date TEXT,
+    code TEXT,
+    acquired_disposed TEXT,
+    shares REAL,
+    price REAL,
+    direct_indirect TEXT,
+    derivative INTEGER NOT NULL DEFAULT 0,
+    shares_owned_after REAL,
+    is_10b5_1 INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS form4_issuer_date
+    ON form4_transactions(issuer_cik, transaction_date);
+CREATE TABLE IF NOT EXISTS coverage_watermarks (
+    dataset TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    complete_through TEXT,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    detail TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (dataset, scope)
+);
+-- Phase 5: XBRL facts (point-in-time by filed_at), dirty queue, views.
+CREATE TABLE IF NOT EXISTS xbrl_facts (
+    issuer_cik INTEGER NOT NULL,
+    taxonomy TEXT NOT NULL,
+    concept TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    period_start TEXT,
+    period_end TEXT NOT NULL,
+    val REAL NOT NULL,
+    accession TEXT,
+    form TEXT,
+    fp TEXT,
+    fy INTEGER,
+    filed_at REAL NOT NULL,
+    frame TEXT,
+    PRIMARY KEY (issuer_cik, taxonomy, concept, unit,
+                 period_start, period_end, accession)
+);
+CREATE INDEX IF NOT EXISTS xbrl_facts_lookup
+    ON xbrl_facts(issuer_cik, concept, period_end, filed_at);
+CREATE TABLE IF NOT EXISTS fundamentals_dirty (
+    issuer_cik INTEGER PRIMARY KEY,
+    reason TEXT,
+    enqueued_at REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS fundamentals_views (
+    issuer_cik INTEGER PRIMARY KEY,
+    cutoff_at REAL NOT NULL,
+    computed_at REAL NOT NULL,
+    input_hash TEXT,
+    payload_json TEXT NOT NULL
+);
+"""),
+    (1, """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    job_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending','running','done','failed','dead')),
+    priority INTEGER NOT NULL DEFAULT 100,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 5,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    lease_until REAL,
+    lease_token TEXT,
+    heartbeat_at REAL,
+    last_error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+-- Single-flight: at most one active job per key, enforced by the DB.
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_key
+    ON jobs(job_key) WHERE state IN ('pending','running');
+CREATE INDEX IF NOT EXISTS jobs_claimable
+    ON jobs(state, next_attempt_at, priority);
+"""),
+    (3, """
+CREATE TABLE IF NOT EXISTS securities (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    security_id TEXT NOT NULL UNIQUE,
+    name TEXT,
+    issuer_cik INTEGER,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS security_identifiers (
+    security_id TEXT NOT NULL REFERENCES securities(security_id),
+    id_type TEXT NOT NULL CHECK (id_type IN ('ticker','cusip','figi')),
+    id_value TEXT NOT NULL,
+    valid_from REAL NOT NULL,
+    valid_to REAL,
+    PRIMARY KEY (id_type, id_value, valid_from)
+);
+-- At most one active owner per identifier value.
+CREATE UNIQUE INDEX IF NOT EXISTS security_identifiers_active
+    ON security_identifiers(id_type, id_value) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS securities_issuer_cik ON securities(issuer_cik);
+CREATE TABLE IF NOT EXISTS releases (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    release_id TEXT NOT NULL UNIQUE,
+    created_at REAL NOT NULL,
+    as_of TEXT,
+    manifest_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS release_pointer (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    current_release_id TEXT,
+    previous_release_id TEXT,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO release_pointer(id) VALUES (1);
+"""),
+    (2, """
+CREATE TABLE IF NOT EXISTS provider_state (
+    provider TEXT PRIMARY KEY,
+    cooldown_until REAL NOT NULL DEFAULT 0,
+    cooldown_level INTEGER NOT NULL DEFAULT 0,
+    last_429_at REAL,
+    next_allowed_at REAL NOT NULL DEFAULT 0,
+    inflight_token TEXT,
+    inflight_until REAL NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS vendor_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','confirmed_empty','unsupported')),
+    payload_json TEXT,
+    report_date TEXT,
+    fetched_at REAL NOT NULL,
+    soft_expires_at REAL NOT NULL,
+    hard_expires_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""),
+]
+
+
+def connect(path=None):
+    """Open (creating parent dirs) a WAL SQLite DB and apply migrations."""
+    if path is None:
+        path = DEFAULT_DB
+    if str(path) != ":memory:":
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    migrate(conn)
+    return conn
+
+
+def migrate(conn):
+    # Read-only fast path: concurrent readers (H5 drill) must not
+    # take a write lock just to discover migrations are applied.
+    if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='schema_migrations'").fetchone():
+        applied = {r[0] for r in conn.execute(
+            "SELECT version FROM schema_migrations")}
+        if {v for v, _ in MIGRATIONS} <= applied:
+            return
+    else:
+        applied = set()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations "
+            "(version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
+    import time
+    for version, ddl in sorted(MIGRATIONS):
+        if version in applied:
+            continue
+        # executescript implicitly commits any open transaction first,
+        # so DDL is applied unwrapped; statements are IF NOT EXISTS.
+        conn.executescript(ddl)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations VALUES (?,?)",
+                     (version, time.time()))

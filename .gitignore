@@ -1,0 +1,7 @@
+# Runtime data: market/SEC caches, SQLite DB, raw archives, releases (regenerable / large)
+data/
+# Generated scan reports and chart payloads (regenerable via `python3 -m screener scan`)
+outputs/
+.venv/
+__pycache__/
+*.py[cod]
