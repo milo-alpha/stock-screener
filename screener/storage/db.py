@@ -11,6 +11,44 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (10, """
+-- I shadow materialization (Sol A+C, 2026-12-22): i-shadow reads
+-- only these pinned runs, folded offline from
+-- holdings_13f_cusip_agg; it never scans holdings_13f (7.36M rows,
+-- 280s timeout). Runs are content-addressed and immutable; kind
+-- distinguishes manual evidence from scheduled promotion
+-- candidates so the promotion gate cannot be faked by re-runs.
+CREATE TABLE IF NOT EXISTS i_shadow_runs (
+    run_id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    kind TEXT NOT NULL
+        CHECK (kind IN ('manual','scheduled_candidate')),
+    period_of_report TEXT NOT NULL,
+    prior_period_of_report TEXT NOT NULL DEFAULT '',
+    cutoff_at REAL NOT NULL,
+    universe_count INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    computed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS i_shadow_results (
+    run_id TEXT NOT NULL REFERENCES i_shadow_runs(run_id),
+    security_id TEXT NOT NULL,
+    symbol TEXT,
+    outcome TEXT NOT NULL
+        CHECK (outcome IN ('pass','fail','unknown','not_applicable')),
+    reason TEXT,
+    h0 INTEGER,
+    h1 INTEGER,
+    delta INTEGER,
+    required_gain INTEGER,
+    cohort_resolved INTEGER,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, security_id)
+);
+CREATE INDEX IF NOT EXISTS i_shadow_runs_latest
+    ON i_shadow_runs(version, period_of_report DESC, cutoff_at DESC);
+"""),
     (9, """
 -- I v1 (2026-12-22): pinned feature outcomes gain not_applicable
 -- (definitively out of scope), distinct from unknown. Wrapped in

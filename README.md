@@ -443,8 +443,24 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
   gate); incomplete/quarantined evidence → unknown (never coerced);
   definitively out of scope → not_applicable. Ownership-%/top-1 are
   nullable diagnostics only, never gates. Pinned into every release
-  feature set with a reconciling outcome ledger
-  (`python3 -m screener i-shadow --cutoff <date>`).
+  feature set with a reconciling outcome ledger.
+- **I shadow materialization (Sol A+C timeout fix)**: `i-shadow`
+  used to recompute over the 7.36M-row `holdings_13f` table and
+  timed out at 280s. Now `python3 -m screener i-materialize`
+  (offline) folds the materialized comparable cohort
+  (`holdings_13f_cusip_agg`, 518 indexed CUSIP lookups) into an
+  immutable pinned run (`i_shadow_runs`/`i_shadow_results`,
+  migration 10), and `python3 -m screener i-shadow` reads only
+  that run, deadline-bounded (`--deadline-seconds`, default 10),
+  `scannedHoldingsRows: 0`. Measured 2026-12-22: materialize
+  478ms, i-shadow 2.8ms; ledger pass 92 / fail 423 / unknown 3
+  (OKE historical-CUSIP union unavailable from aggregate counts,
+  VYLR unmapped, XOM artifact) = 518 reconciles. No pinned run →
+  honest `unavailable` (exit 2), never a slow-path fallback.
+  Promotion gate evidence is reported from recorded runs only:
+  1/2 quarter pairs (2026-06-30→2026-09-30), 0/2 scheduled
+  candidates — manual runs and same-slice re-runs never count as
+  scheduled candidates, so the gate is not met and I stays shadow.
 - **Yahoo bars gate**: spacing + worker cap + durable Retry-After
   cooldown + kill switch (above). Not the holders 1req/5s policy.
 - **SEC cache TTL by class**: immutable filing bytes never expire;

@@ -48,9 +48,23 @@ def main():
     dn.add_argument("--cutoff", default=None)
     sub.add_parser("holdings-drills", help="H5 recovery/load drills")
     ish = sub.add_parser("i-shadow",
-                        help="I v1 shadow ledger over registry universe "
-                             "(read-only compute, never fetches/pins)")
-    ish.add_argument("--cutoff", default=None)
+                        help="I v1 shadow ledger from the pinned "
+                             "materialized run (deadline-bounded, "
+                             "never scans holdings_13f)")
+    ish.add_argument("--deadline-seconds", type=float, default=10.0)
+    ish.add_argument("--expected", type=int, default=518,
+                     help="ledger must reconcile to this N")
+    ish.add_argument("--run-id", default=None)
+    imat = sub.add_parser("i-materialize",
+                          help="offline: fold holdings_13f_cusip_agg "
+                               "into a pinned I shadow run")
+    imat.add_argument("--kind", default="manual",
+                      choices=("manual", "scheduled_candidate"))
+    imat.add_argument("--period", default=None)
+    imat.add_argument("--prior-period", default=None)
+    imat.add_argument("--cutoff", type=float, default=None,
+                      help="aggregate cutoff_at epoch")
+    imat.add_argument("--deadline-seconds", type=float, default=30.0)
     pp = sub.add_parser("pit-parity",
                         help="PIT parity: archive effective-accession "
                              "resolution vs independent reference")
@@ -260,24 +274,26 @@ def main():
         return
     if args.cmd in ("sec13f-backfill-plan", "sec13f-reconcile",
                     "holdings-denominators", "holdings-drills",
-                    "i-shadow", "pit-parity"):
+                    "i-shadow", "i-materialize", "pit-parity"):
         from .storage import connect
         from .storage.clock import system_clock
         from . import institutional_ops as OPS
         conn = connect()
-        if args.cmd == "i-shadow":
-            from .features import PinnedFeatureEngine
-            from .storage import SecurityRegistry
-            registry = SecurityRegistry(conn, system_clock)
-            rows = [{"symbol": r["ticker"], "securityId": r["security_id"]}
-                    for r in conn.execute(
-                        "SELECT s.security_id, i.id_value AS ticker "
-                        "FROM securities s JOIN security_identifiers i "
-                        "ON i.security_id=s.security_id AND i.id_type='ticker' "
-                        "AND i.valid_to IS NULL ORDER BY i.id_value")]
-            _, summary = PinnedFeatureEngine(conn, system_clock).compute(
-                rows, cutoff=args.cutoff)
-            print(json.dumps(summary, ensure_ascii=False))
+        if args.cmd in ("i-shadow", "i-materialize"):
+            from .i_shadow import materialize_i_shadow, read_i_shadow
+            if args.cmd == "i-materialize":
+                out = materialize_i_shadow(
+                    conn, system_clock, kind=args.kind,
+                    period=args.period, prior_period=args.prior_period,
+                    cutoff=args.cutoff,
+                    deadline_seconds=args.deadline_seconds)
+            else:
+                out = read_i_shadow(
+                    conn, deadline_seconds=args.deadline_seconds,
+                    expected=args.expected, run_id=args.run_id)
+            print(json.dumps(out, ensure_ascii=False))
+            if out.get("status") != "ok":
+                raise SystemExit(2)
             return
         if args.cmd == "pit-parity":
             from .edgar_archive import EdgarArchive, _epoch

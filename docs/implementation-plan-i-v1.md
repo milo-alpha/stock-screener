@@ -22,3 +22,19 @@ needs 2 quarter pairs + 2 scheduled candidates per Sol gate).
 Phase7 diagnostics: nullable ownership/top1, never gate (values None until
 a trustworthy denominator source exists; share sums stay unused).
 Phase8 cleanup: dead code deleted, pyproject, DF once, HK/crypto deferred.
+
+## Timeout fix (Sol A+C, 2026-12-22)
+i-shadow no longer recomputes over holdings_13f (7.36M rows, 280s
+timeout). i-materialize folds holdings_13f_cusip_agg (materialized
+comparable cohort, panel 8,794) into pinned i_shadow_runs/results
+(migration 10); i-shadow reads pinned run only, deadline-bounded
+(progress handler), scannedHoldingsRows=0. Measured: materialize
+478ms, i-shadow 2.8ms internal. Ledger pass92/fail423/unknown3=518
+(OKE historical-CUSIP union not derivable from aggregate counts,
+VYLR unmapped, XOM artifact; all explained unknowns).
+Promotion gate evidence (recorded runs only, not faked):
+quarter pairs 1/2 (2026Q2->Q3), scheduled candidates 0/2,
+gateMet=false, mode=shadow, promoted=false. Remaining: one more
+real quarter pair (needs Q4 2026 filings / backfill decision) and
+two scheduled-candidate runs over distinct slices, then
+I_V1_MODE=enforced is Karlos's call.
