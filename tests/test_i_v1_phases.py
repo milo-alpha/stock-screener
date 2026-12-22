@@ -71,7 +71,7 @@ class TestIV1(unittest.TestCase):
                           ["public_13f_top1_pct_reported_shares"])
 
     def test_mode_env_fail_closed(self):
-        self.assertEqual(mode_from_env({}), "shadow")
+        self.assertEqual(mode_from_env({}), "enforced")  # Karlos-directed 2026-12-22
         self.assertEqual(mode_from_env({"I_V1_MODE": "enforced"}),
                          "enforced")
         self.assertEqual(mode_from_env({"I_V1_MODE": "bogus"}), "off")
@@ -98,6 +98,17 @@ class TestIV1(unittest.TestCase):
         self.assertEqual(enforced["group"], "完整通過")
         failed = R.can_slim(**kw, i_result=ev(20, 21))
         self.assertEqual(failed["rules"]["I"]["status"], "fail")
+        self.assertEqual(failed["label"], "不符合")
+        self.assertEqual(failed["group"], "不符合")
+        # relabel after pin replaces I: unknown never coerced
+        base = {k: "pass" for k in "CANSLM"}
+        self.assertEqual(R.relabel_can_slim({**base, "I": "pass"})["label"],
+                         "完整通過")
+        self.assertEqual(R.relabel_can_slim({**base, "I": "fail"})["label"],
+                         "不符合")
+        unk = R.relabel_can_slim({**base, "I": "unknown"})
+        self.assertEqual(unk["label"], "可評估項全通過；I 待補")
+        self.assertEqual(unk["status"], "unknown")
 
 
 class TestYahooGate(unittest.TestCase):

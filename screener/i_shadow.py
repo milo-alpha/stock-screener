@@ -360,6 +360,11 @@ def promotion_evidence(conn):
         "gateMet": gate_met,
         "mode": mode_from_env(),
         "promoted": bool(gate_met and mode_from_env() == "enforced"),
+        "enforced": mode_from_env() == "enforced",
+        "enforcementProvenance": ("Karlos-directed 2026-12-22; "
+                                  "promotion gate unmet"
+                                  if mode_from_env() == "enforced"
+                                  and not gate_met else None),
         "note": "scheduled candidates are counted only from runs "
                 "recorded with kind=scheduled_candidate over "
                 "distinct evidence slices; none are fabricated",

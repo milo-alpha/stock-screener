@@ -438,7 +438,9 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
 
 - **I evaluator** `screener/institutional.py`:
   `i.public_13f_broadening.v1`, mode `I_V1_MODE=off|shadow|enforced`
-  (default shadow). Pass: H1≥20 distinct managers and gain
+  (default **enforced** since 2026-12-22,
+  Karlos-directed; promotion gate unmet at enforcement — see
+  below). Pass: H1≥20 distinct managers and gain
   ≥max(5, ceil(5%·H0)) on the comparable 13F cohort (≥95% resolution
   gate); incomplete/quarantined evidence → unknown (never coerced);
   definitively out of scope → not_applicable. Ownership-%/top-1 are
@@ -460,7 +462,10 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
   Promotion gate evidence is reported from recorded runs only:
   1/2 quarter pairs (2026-06-30→2026-09-30), 0/2 scheduled
   candidates — manual runs and same-slice re-runs never count as
-  scheduled candidates, so the gate is not met and I stays shadow.
+  scheduled candidates. The gate was NOT met when Karlos directed
+  enforcement on 2026-12-22 ("幫我實裝埋 I"); I is enforced by
+  operator decision, not by gate pass, and outputs label that
+  provenance. Rollback: `I_V1_MODE=shadow`.
 - **Yahoo bars gate**: spacing + worker cap + durable Retry-After
   cooldown + kill switch (above). Not the holders 1req/5s policy.
 - **SEC cache TTL by class**: immutable filing bytes never expire;

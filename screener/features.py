@@ -21,8 +21,8 @@ panel, or a corporate-action-sized delta are ``unknown``, never
 guessed. Since 2026-12-22 the pinned set also carries
 ``i.public_13f_broadening.v1`` (institutional.evaluate_i) in shadow
 mode by default: computed and pinned, but CAN SLIM I stays
-unknown/non-blocking until I_V1_MODE=enforced after promotion
-gates. Ownership-%/top-1 are nullable diagnostics, never gates.
+enforced by default since 2026-12-22 (Karlos-directed;
+promotion gate unmet at enforcement, labelled in outputs). Ownership-%/top-1 are nullable diagnostics, never gates.
 
 A pinned set is content-addressed (cutoff + config + evidence) and
 immutable in SQLite; publishing a release binds release -> set.
@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 
 from .edgar_archive import EdgarArchive, _date, _epoch
 from .institutional import KEY_I, evaluate_i, ledger_for_rows, mode_from_env
+from . import rules as _rules
 from .storage.envelopes import coverage as coverage_dict
 from .storage.securities import SecurityRegistry
 
@@ -60,7 +61,7 @@ class FeatureConfig:
     artifact_dominance: float = 0.90
     form4_window_days: int = 90
     form4_min_purchase_owners: int = 2
-    # I v1 mode: off|shadow|enforced (env I_V1_MODE, default shadow)
+    # I v1 mode: off|shadow|enforced (env I_V1_MODE, default enforced)
     i_mode: str = field(default_factory=mode_from_env)
     i_diagnostics: bool = True
 
@@ -513,6 +514,8 @@ class PinnedFeatureEngine:
                             cs["rule_reasons"]["I"] = fi["reason"]
                         else:
                             cs["rule_reasons"].pop("I", None)
+                    if isinstance(cs.get("rules"), dict):
+                        cs.update(_rules.relabel_can_slim(cs["rules"]))
         return {"featureSetId": set_id, "summary": summary}
 
     def bind_release(self, release_id, feature_set_id):

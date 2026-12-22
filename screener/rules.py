@@ -247,13 +247,26 @@ def can_slim(*, c_eps_growth, c_reason, a_result, a_reason, is_new_high, catalys
 def can_slim_label(rules: dict) -> str:
     enabled = {k: v for k, v in rules.items() if k != "I"}
     unknown_keys = [k for k, v in rules.items() if v["status"] == UNKNOWN]
-    if all(v["status"] == PASS for v in rules.values()):
+    states = [v["status"] for v in rules.values() if v["status"] != NA]
+    if states and all(s == PASS for s in states):
         return "完整通過"
-    if all(v["status"] == PASS for v in enabled.values()):
-        return "可評估項全通過；I 待補"
     if any(v["status"] == FAIL for v in rules.values()):
         return "不符合"
+    if all(v["status"] == PASS for v in enabled.values()):
+        return "可評估項全通過；I 待補"
     return "待補證據：" + "、".join(unknown_keys)
+
+
+def relabel_can_slim(statuses: dict) -> dict:
+    """Recompute status/label/group from a {letter: status} dict.
+
+    Used when pinned I (enforced) replaces the scan-time I unknown:
+    label/group must follow the enforced outcome, never lag it.
+    """
+    rules = {k: rule(v) for k, v in statuses.items()}
+    return {"status": aggregate(rules),
+            "label": can_slim_label(rules),
+            "group": grouping(rules)}
 
 
 def grouping(rules: dict) -> str:

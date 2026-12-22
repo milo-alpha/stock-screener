@@ -51,7 +51,8 @@ class TestDashboard(unittest.TestCase):
         self.assertEqual(q["minervini8of8"], 1)
         self.assertEqual(q["canSlimEvaluableCompletePass"], 1)
         self.assertEqual(q["canSlimEvaluable"], 2)
-        self.assertIn("I 待補", q["canSlimLabel"])
+        self.assertIn("enforced", q["canSlimLabel"])
+        self.assertEqual(q["canSlimCompletePass"], 0)
         self.assertIsNone(q["custom"])
 
     def test_dashboard_rs_top3(self):

@@ -9,10 +9,13 @@ pass/fail); definitively out-of-scope securities are
 diagnostics only -- they never gate I (denominators can be missing,
 revised or class-mismatched, and concentration is not failed breadth).
 
-Mode: ``I_V1_MODE=off|shadow|enforced`` (default shadow). Shadow
-computes and pins the outcome but CAN SLIM I stays unknown /
-non-blocking until promotion gates pass; enforced lets the outcome
-drive the I rule. Unknown is never a defect to eliminate by guessing.
+Mode: ``I_V1_MODE=off|shadow|enforced`` (default enforced since
+2026-12-22, directed by Karlos: "幫我實裝埋 I"). Provenance: the
+Sol promotion gate was NOT met at enforcement (quarter pairs 1/2,
+scheduled candidates 0/2) -- enforcement is an operator decision,
+not a gate pass, and outputs must label it as such. Shadow/off
+remain available via env for rollback. Unknown is never a defect
+to eliminate by guessing.
 """
 from __future__ import annotations
 
@@ -31,7 +34,7 @@ MIN_COHORT_RESOLUTION = 0.95
 
 
 def mode_from_env(env=None):
-    value = (env or os.environ).get("I_V1_MODE", "shadow").strip().lower()
+    value = (env or os.environ).get("I_V1_MODE", "enforced").strip().lower()
     return value if value in MODES else "off"  # fail closed
 
 

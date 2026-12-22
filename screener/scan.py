@@ -218,7 +218,8 @@ def sector_heatmap(results):
 
 
 def quick_screener(results, pat_counts):
-    """快速篩選 counts. CAN SLIM honest: I always unknown, so no 完整通過."""
+    """快速篩選 counts. I enforced (i.public_13f_broadening.v1,
+    Karlos-directed 2026-12-22, promotion gate unmet) once pinned."""
     evaluable = sum(1 for r in results
                     if all(v in ("pass", "fail")
                            for k, v in r["can_slim"]["rules"].items() if k != "I"))
@@ -227,9 +228,11 @@ def quick_screener(results, pat_counts):
     return {
         "minervini8of8": sum(1 for r in results
                              if r["minervini"]["status"] == "pass"),
+        "canSlimCompletePass": sum(1 for r in results
+                                   if r["can_slim"]["label"] == "完整通過"),
         "canSlimEvaluableCompletePass": eval_pass,
         "canSlimEvaluable": evaluable,
-        "canSlimLabel": "可評估項全通過；I 待補（I v1 shadow，未 promote 前無完整通過）",
+        "canSlimLabel": "I 已 enforced（i.public_13f_broadening.v1；Karlos 2026-12-22 directed，promotion gate 未過）；完整通過計入 I",
         "vcpCandidates": pat_counts.get("vcpCandidates"),
         "cupHandleCandidates": pat_counts.get("cupHandleCandidates"),
         "custom": None,
@@ -347,7 +350,7 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                                       "S": cs["rules"]["S"]["observed"],
                                       "N": {"newHigh": is_nh, "catalystProxy8k": cat},
                                       "I": {"status": "unknown",
-                                            "reason": "i.public_13f_broadening.v1 shadow (pinned per release); CAN SLIM I stays unknown/non-blocking until promotion gates pass."}}},
+                                            "reason": "i.public_13f_broadening.v1 enforced (pinned per release; Karlos-directed 2026-12-22, promotion gate unmet)"}}},
         })
 
     fully = sum(1 for r in results

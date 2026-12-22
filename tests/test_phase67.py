@@ -167,15 +167,16 @@ class Phase6Test(Phase67Base):
         bound = self.engine.for_release(manifest["releaseId"])
         self.assertEqual(
             bound["features"][self.ids["AAPL"]][KEY_13F]["value"], 1)
-        # I v1 shadow: status untouched; descriptive delta pass,
-        # I outcome fail (fixture panel far below H1>=20 floor).
+        # I v1 enforced (default, Karlos-directed 2026-12-22):
+        # descriptive delta pass, I outcome fail (fixture panel far
+        # below H1>=20 floor) drives the official I rule.
         row = payload["results"][0]
-        self.assertEqual(row["can_slim"]["rules"]["I"], "unknown")
+        self.assertEqual(row["can_slim"]["rules"]["I"], "fail")
         ev_i = row["can_slim"]["evidence"]["I"]
         self.assertEqual(ev_i["descriptiveFeature"]["outcome"], "pass")
         self.assertEqual(ev_i["pinnedFeature"]["outcome"], "fail")
         self.assertEqual(ev_i["shadowOutcome"], "fail")
-        self.assertEqual(ev_i["mode"], "shadow")
+        self.assertEqual(ev_i["mode"], "enforced")
 
     def test_aggregate_all_kleene(self):
         self.assertEqual(aggregate_all(["pass", "pass"]), "pass")
