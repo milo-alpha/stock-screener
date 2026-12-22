@@ -31,7 +31,8 @@ Delete a cache file to force refetch of that item.
 - **CAN SLIM-style**: C/A from EDGAR GAAP diluted EPS, N = 252d new high
   (catalyst source unverified → unknown otherwise), S = `base_high`
   (B(t) && !B(t−1), volume ≥1.4× prior-50 mean), L = RS≥80,
-  I = unknown (Phase 1 cap: best label is 「可評估項全通過；I 待補」),
+  I = `i.public_13f_broadening.v1` shadow (2026-12-22; unknown/non-blocking
+  until promoted, best label 「可評估項全通過；I 待補」),
   M = SPX close>SMA50>SMA200 local proxy.
 - Aggregation removes `not_applicable`, never `unknown`;
   `phaseEvaluableCompleteCount` counts six enabled CAN SLIM items conclusive.
@@ -47,12 +48,15 @@ Delete a cache file to force refetch of that item.
 | Daily bars | Yahoo Finance chart API, range=2y | `close` split-adjusted, dividend **not** adjusted (FSD §3.2 provisional); volume as reported |
 | EPS | SEC EDGAR companyconcept `EarningsPerShareDiluted` (USD/shares), ticker→CIK via `company_tickers.json` | GAAP diluted; single-quarter as disclosed only |
 
-Rate limits: Yahoo fetched with 8 threads; EDGAR sequential with 0.12s sleep
+Rate limits: Yahoo bars through a bars-specific gate (0.25s spacing,
+4 workers, durable 429 cooldown; env-tunable, kill switch
+`SCREENER_YAHOO_BARS_DISABLED=1`); EDGAR sequential with 0.12s sleep
 and a declared User-Agent, well under SEC fair-access limits.
 
 ## Known limits
 
-- I (institutional sponsorship) has no Phase 1 source → always unknown;
+- I (institutional sponsorship) is shadow v1 → unknown/non-blocking
+  until promotion gates pass (see below);
   CAN SLIM can never show 「完整通過」 in Phase 1.
 - C/A use GAAP diluted EPS, not the adjusted EPS IBD typically uses;
   companies that don't report the concept (or report only annually) → unknown.
@@ -428,3 +432,31 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
   decision); backfill jobs are durable markers awaiting bulk
   ingest, no per-accession fetcher; Yahoo worker transport still
   not live-verified from the engine.
+
+
+## I v1 + peer-review remediation (2026-12-22, Sol plan phases 0–8)
+
+- **I evaluator** `screener/institutional.py`:
+  `i.public_13f_broadening.v1`, mode `I_V1_MODE=off|shadow|enforced`
+  (default shadow). Pass: H1≥20 distinct managers and gain
+  ≥max(5, ceil(5%·H0)) on the comparable 13F cohort (≥95% resolution
+  gate); incomplete/quarantined evidence → unknown (never coerced);
+  definitively out of scope → not_applicable. Ownership-%/top-1 are
+  nullable diagnostics only, never gates. Pinned into every release
+  feature set with a reconciling outcome ledger
+  (`python3 -m screener i-shadow --cutoff <date>`).
+- **Yahoo bars gate**: spacing + worker cap + durable Retry-After
+  cooldown + kill switch (above). Not the holders 1req/5s policy.
+- **SEC cache TTL by class**: immutable filing bytes never expire;
+  mutable metadata/facts/discovery revalidate after 24h,
+  stale-on-error. Contact via `SCREENER_CONTACT_EMAIL`.
+- **PIT parity**: `python3 -m screener pit-parity --period <date>`
+  checks archive amendment resolution against an independent
+  reference; later restatements never rewrite earlier cutoffs.
+- **Holdings decoupled from bars**: 13F aggregate/feature pinning
+  never depend on bars success (pin failure is isolated in publish).
+- Dead stubs removed (`fundamentals.py`, `edgar_thin.py`,
+  `sentiment.py`, `core/`); `pyproject.toml` declares dependencies;
+  scan builds one DataFrame per symbol.
+- Deferred honestly: HK/crypto/commodity, MTF, Form 4 live ingest,
+  6-quarter 13F backfill (operator decision), panel hosting.

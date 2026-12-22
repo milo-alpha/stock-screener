@@ -47,6 +47,15 @@ def main():
     dn.add_argument("--prior-period", default=None)
     dn.add_argument("--cutoff", default=None)
     sub.add_parser("holdings-drills", help="H5 recovery/load drills")
+    ish = sub.add_parser("i-shadow",
+                        help="I v1 shadow ledger over registry universe "
+                             "(read-only compute, never fetches/pins)")
+    ish.add_argument("--cutoff", default=None)
+    pp = sub.add_parser("pit-parity",
+                        help="PIT parity: archive effective-accession "
+                             "resolution vs independent reference")
+    pp.add_argument("--period", required=True)
+    pp.add_argument("--cutoff", default=None)
     fg = sub.add_parser("fear-greed",
                         help="read CNN Fear & Greed envelope (never fetches inline)")
     fw = sub.add_parser("fear-greed-worker",
@@ -250,11 +259,49 @@ def main():
                                  ensure_ascii=False))
         return
     if args.cmd in ("sec13f-backfill-plan", "sec13f-reconcile",
-                    "holdings-denominators", "holdings-drills"):
+                    "holdings-denominators", "holdings-drills",
+                    "i-shadow", "pit-parity"):
         from .storage import connect
         from .storage.clock import system_clock
         from . import institutional_ops as OPS
         conn = connect()
+        if args.cmd == "i-shadow":
+            from .features import PinnedFeatureEngine
+            from .storage import SecurityRegistry
+            registry = SecurityRegistry(conn, system_clock)
+            rows = [{"symbol": r["ticker"], "securityId": r["security_id"]}
+                    for r in conn.execute(
+                        "SELECT s.security_id, i.id_value AS ticker "
+                        "FROM securities s JOIN security_identifiers i "
+                        "ON i.security_id=s.security_id AND i.id_type='ticker' "
+                        "AND i.valid_to IS NULL ORDER BY i.id_value")]
+            _, summary = PinnedFeatureEngine(conn, system_clock).compute(
+                rows, cutoff=args.cutoff)
+            print(json.dumps(summary, ensure_ascii=False))
+            return
+        if args.cmd == "pit-parity":
+            from .edgar_archive import EdgarArchive, _epoch
+            from .institutional import effective_accessions_at
+            cutoff = system_clock() if args.cutoff is None else _epoch(args.cutoff)
+            archive = EdgarArchive(conn, system_clock)
+            eff, quar, notices = archive.effective_accessions(
+                args.period, cutoff)
+            filings = [dict(r) for r in conn.execute(
+                "SELECT accession,form,filer_cik,period_of_report,"
+                "filed_at,amendment_type FROM edgar_filings "
+                "WHERE form LIKE '13F%' AND period_of_report=? "
+                "AND parse_status='parsed'", (args.period,))]
+            ref, ref_quar, ref_notices = effective_accessions_at(
+                filings, cutoff)
+            ref_eff = {m: accs for (m, _), accs in ref.items()}
+            print(json.dumps({
+                "period": args.period, "cutoff": cutoff,
+                "parity": eff == ref_eff
+                and sorted(quar) == sorted(m for m, _ in ref_quar),
+                "effectiveManagers": len(eff),
+                "quarantined": len(quar), "notices": len(notices)},
+                ensure_ascii=False))
+            return
         if args.cmd == "sec13f-backfill-plan":
             out = OPS.backfill_plan(conn, args.latest_period,
                                     args.quarters)

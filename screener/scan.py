@@ -1,7 +1,7 @@
 """Phase 1 scan orchestration + JSON/Markdown report (FSD v3.3.2)."""
 from __future__ import annotations
 import json
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from pathlib import Path
 from . import data as D
 from . import rules as R
@@ -229,7 +229,7 @@ def quick_screener(results, pat_counts):
                              if r["minervini"]["status"] == "pass"),
         "canSlimEvaluableCompletePass": eval_pass,
         "canSlimEvaluable": evaluable,
-        "canSlimLabel": "可評估項全通過；I 待補（I 無來源，CAN SLIM 無完整通過）",
+        "canSlimLabel": "可評估項全通過；I 待補（I v1 shadow，未 promote 前無完整通過）",
         "vcpCandidates": pat_counts.get("vcpCandidates"),
         "cupHandleCandidates": pat_counts.get("cupHandleCandidates"),
         "custom": None,
@@ -300,22 +300,24 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
         mv = R.minervini(bars, rating)
         c_growth, c_reason, c_ev = eps_growth_c(eps_map.get(s, []), evidence_cutoff)
         a_res, a_reason, a_ev = annual_a(eps_map.get(s, []), evidence_cutoff)
+        is_nh = R.new_high(bars)
         cs = R.can_slim(c_eps_growth=c_growth, c_reason=c_reason,
                         a_result=a_res, a_reason=a_reason,
-                        is_new_high=R.new_high(bars), catalyst=None,
+                        is_new_high=is_nh, catalyst=None,
                         s_rule=R.base_high(bars), rs_rating=rating,
                         market_ok=market_ok)
         trend_ok = all(mv["rules"][k]["status"] == "pass" for k in
                        ("price_above_150_200", "price_above_50", "above_52w_low"))
-        pat = P.evaluate_pattern(pd.DataFrame(bars), trend_ok)
-        chart_pat = P.evaluate_chart_patterns(pd.DataFrame(bars), trend_ok)
-        _lv = P.chart_levels(pd.DataFrame(bars))
+        df = pd.DataFrame(bars)  # built once per symbol, shared read-only
+        pat = P.evaluate_pattern(df, trend_ok)
+        chart_pat = P.evaluate_chart_patterns(df, trend_ok)
+        _lv = P.chart_levels(df)
         _levels = [pat.get("pivot"), pat.get("invalidation")]
         for _cp in ([chart_pat["primary"]] if chart_pat["primary"] else []) + chart_pat["secondary"]:
             _levels += [_cp.get("pivot"), _cp.get("invalidation")]
         for _z in _lv["zones"]:
             _levels += [_z["low"], _z["high"]]
-        candle = CD.evaluate_candles(pd.DataFrame(bars), key_levels=_levels)
+        candle = CD.evaluate_candles(df, key_levels=_levels)
         dates = b["dates"] if b else []
         pat_out = {k: v for k, v in pat.items()
                    if k not in ("triggered_idx", "confirmed_idx")}
@@ -343,9 +345,9 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                          "rule_reasons": {k: v["reason"] for k, v in cs["rules"].items() if v["reason"]},
                          "evidence": {"C": c_ev, "A": a_ev,
                                       "S": cs["rules"]["S"]["observed"],
-                                      "N": {"newHigh": R.new_high(bars), "catalystProxy8k": cat},
+                                      "N": {"newHigh": is_nh, "catalystProxy8k": cat},
                                       "I": {"status": "unknown",
-                                            "reason": "SEC 13F is primary descriptive evidence (QoQ comparable-panel manager count, pinned per release Phase 6); CAN SLIM I stays unknown/non-blocking, no I pass."}}},
+                                            "reason": "i.public_13f_broadening.v1 shadow (pinned per release); CAN SLIM I stays unknown/non-blocking until promotion gates pass."}}},
         })
 
     fully = sum(1 for r in results

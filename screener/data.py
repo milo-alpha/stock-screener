@@ -5,15 +5,25 @@ Price basis: Yahoo chart `close` is split-adjusted, dividend NOT adjusted
 Volume is raw as reported by Yahoo (split-adjusted by Yahoo historically).
 """
 from __future__ import annotations
-import hashlib, html, json, re, time, urllib.request, urllib.error
+import hashlib, html, json, logging, os, re, threading, time
+import urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 UA_BROWSER = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 MuseStockScreener/0.1"
-UA_SEC = "MuseStockScreener/0.1 (research; contact: milom@muse.ai)"
+
+
+def sec_ua():
+    """SEC fair-access UA; contact env-driven for community use."""
+    contact = os.environ.get("SCREENER_CONTACT_EMAIL", "milom@muse.ai")
+    return f"MuseStockScreener/0.1 (research; contact: {contact})"
+
+
+UA_SEC = sec_ua()  # back-compat snapshot; call sec_ua() for live env
 
 
 def _get(url, ua, timeout=30):
@@ -22,14 +32,49 @@ def _get(url, ua, timeout=30):
         return r.read()
 
 
-def _cache_json(path: Path, producer, offline=False):
-    if path.exists():
+# SEC cache classes (Sol Phase 4): immutable filing bytes never
+# expire by time; mutable metadata/facts revalidate on a backstop
+# TTL so EPS/8-K cannot silently freeze at first fetch (the old
+# cache-forever bug). Discovery (ticker map) is mutable metadata.
+SEC_CACHE_TTL = {"immutable": None, "discovery": 86400,
+                 "metadata": 86400, "facts": 86400}
+
+
+def cache_fresh(path: Path, ttl_seconds=None, now=None):
+    if not path.exists():
+        return False
+    if ttl_seconds is None:
+        return True
+    age = (time.time() if now is None else now) - path.stat().st_mtime
+    return age <= ttl_seconds
+
+
+def _write_json_atomic(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def _cache_json(path: Path, producer, offline=False, ttl_seconds=None):
+    """TTL-aware cache. Stale-on-error: a failed refresh returns the
+    last-good copy (logged) instead of blanking evidence."""
+    if cache_fresh(path, ttl_seconds):
         return json.loads(path.read_text()), True
     if offline:
+        if path.exists():  # stale but labelled by caller provenance
+            return json.loads(path.read_text()), True
         return None, False
-    data = producer()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data))
+    try:
+        data = producer()
+    except Exception as exc:
+        if path.exists():
+            log.warning("cache refresh failed for %s (%s: %s); "
+                        "serving stale copy", path.name,
+                        type(exc).__name__, exc)
+            return json.loads(path.read_text()), True
+        raise
+    _write_json_atomic(path, data)
     return data, False
 
 
@@ -177,45 +222,124 @@ def fetch_universe(offline=False):
     return merge_universe(snaps)
 
 
-def fetch_constituents(offline=False):
-    """Wikipedia S&P 500 list snapshot, cached with retrieval date."""
-    today = date.today().isoformat()
-    path = DATA / f"constituents_{today}.json"
-    existing = sorted(p for p in DATA.glob("constituents_*.json")
-                      if re.fullmatch(r"constituents_\d{4}-\d{2}-\d{2}\.json", p.name))
-    if offline and existing:
-        return json.loads(existing[-1].read_text())
-    if path.exists():
-        return json.loads(path.read_text())
-
-    def produce():
-        raw = _get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", UA_BROWSER).decode("utf-8", "replace")
-        m = re.search(r'id="constituents".*?</table>', raw, re.S)
-        if not m:
-            raise RuntimeError("constituents table not found on Wikipedia page")
-        rows = re.findall(r"<tr[^>]*>(.*?)</tr>", m.group(0), re.S)
-        out = []
-        for row in rows[1:]:
-            cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", row, re.S)
-            if len(cells) < 4:
-                continue
-            clean = [html.unescape(re.sub(r"<[^>]+>", "", c)).strip() for c in cells]
-            symbol = clean[0].replace(".", "-")  # BRK.B -> BRK-B for Yahoo
-            out.append({"symbol": symbol, "symbol_raw": clean[0], "name": clean[1],
-                        "sector": clean[2] if len(clean) > 2 else None})
-        if len(out) < 400:
-            raise RuntimeError(f"only {len(out)} constituents parsed")
-        return {"source": "Wikipedia List of S&P 500 companies",
-                "retrievedAt": datetime.now(timezone.utc).isoformat(),
-                "snapshotDate": today, "count": len(out), "constituents": out}
-    data, _ = _cache_json(path, produce, offline)
-    return data
-
 
 # ---------------------------------------------------------------- Yahoo bars
-def _yahoo_symbol(sym):
-    return sym  # already BRK-B style
 
+# ---------------------------------------------------------------- Yahoo gate
+class YahooCooldown(Exception):
+    """Bars gate in 429 cooldown / kill switch; serve stale, never send."""
+    def __init__(self, retry_at, reason="cooldown"):
+        self.retry_at = retry_at
+        self.reason = reason
+        super().__init__(f"yahoo bars {reason} until {retry_at}")
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+class YahooBarsGate:
+    """Bars-specific Yahoo transport gate (Sol Phase 1).
+
+    Deliberately NOT the holders policy (1 req/5s would make a
+    518-name scan ~43min): bars get spacing between request starts
+    (default 0.25s, env SCREENER_YAHOO_BARS_SPACING), a worker cap
+    (default 4, env SCREENER_YAHOO_BARS_WORKERS), durable 429
+    cooldown honouring Retry-After (persisted under data/ so a
+    restart cannot send during cooldown), and a kill switch
+    (SCREENER_YAHOO_BARS_DISABLED=1). One shared gate for every
+    bars call site, including sentiment/index refreshes.
+    """
+
+    def __init__(self, spacing=None, state_path=None, clock=time.time,
+                 sleep=time.sleep):
+        self._spacing = spacing
+        self._state_path = state_path
+        self.clock = clock
+        self.sleep = sleep
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+        self._cooldown_until = 0.0
+        self._loaded_path = None
+
+    @property
+    def spacing(self):
+        return self._spacing if self._spacing is not None else \
+            _env_float("SCREENER_YAHOO_BARS_SPACING", 0.25)
+
+    @property
+    def max_workers(self):
+        return max(1, int(_env_float("SCREENER_YAHOO_BARS_WORKERS", 4)))
+
+    @property
+    def disabled(self):
+        return os.environ.get("SCREENER_YAHOO_BARS_DISABLED") == "1"
+
+    def _path(self):
+        return self._state_path or (DATA / "yahoo_bars_gate.json")
+
+    def _load(self):
+        path = self._path()
+        if self._loaded_path == path:
+            return
+        self._loaded_path = path
+        try:
+            state = json.loads(path.read_text())
+            self._cooldown_until = float(state.get("cooldown_until") or 0)
+        except Exception:
+            self._cooldown_until = 0.0
+
+    def _persist(self):
+        try:
+            _write_json_atomic(self._path(),
+                               {"cooldown_until": self._cooldown_until})
+        except Exception as exc:  # persistence failure must not send
+            log.warning("yahoo gate state persist failed: %s", exc)
+
+    def acquire(self):
+        """Reserve a request start; raises YahooCooldown, else waits
+        only for spacing (bounded by spacing, never cooldown)."""
+        if self.disabled:
+            raise YahooCooldown(None, "disabled")
+        with self._lock:
+            self._load()
+            now = self.clock()
+            if self._cooldown_until > now:
+                raise YahooCooldown(self._cooldown_until)
+            start = max(now, self._next_allowed)
+            self._next_allowed = start + self.spacing
+            wait = start - now
+        if wait > 0:
+            self.sleep(wait)
+        return start
+
+    def record_429(self, retry_after=None):
+        from .storage.provider_gate import parse_retry_after
+        delay = parse_retry_after(retry_after, self.clock()) \
+            if isinstance(retry_after, str) else retry_after
+        # Retry-After is a floor; default 10min, cap 6h (holders parity)
+        delay = min(max(float(delay or 0), 600.0), 6 * 3600.0)
+        with self._lock:
+            self._load()
+            self._cooldown_until = max(self._cooldown_until,
+                                       self.clock() + delay)
+            self._persist()
+            until = self._cooldown_until
+        log.warning("yahoo bars 429; cooldown until %s", until)
+        return until
+
+    def state(self):
+        with self._lock:
+            self._load()
+            return {"disabled": self.disabled, "spacing": self.spacing,
+                    "maxWorkers": self.max_workers,
+                    "cooldownUntil": self._cooldown_until or None}
+
+
+BARS_GATE = YahooBarsGate()
 
 def fetch_bars(symbol, offline=False, range_="2y", refresh=False):
     """Returns dict {symbol, dates[], open,high,low,close,volume, provenance} or None.
@@ -228,24 +352,35 @@ def fetch_bars(symbol, offline=False, range_="2y", refresh=False):
     if refresh and not offline:
         try:
             data = _produce_bars(symbol, range_)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data))
+            _write_json_atomic(path, data)
             return data
-        except Exception:
+        except Exception as exc:
+            log.warning("yahoo bars fetch failed %s (%s: %s)%s", symbol,
+                        type(exc).__name__, exc,
+                        "; serving stale cache" if path.exists() else "")
             if path.exists():
                 return json.loads(path.read_text())
             return None
     try:
         data, _ = _cache_json(path, lambda: _produce_bars(symbol, range_), offline)
         return data
-    except Exception:
+    except Exception as exc:
+        log.warning("yahoo bars fetch failed %s (%s: %s)", symbol,
+                    type(exc).__name__, exc)
         return None
 
 
 def _produce_bars(symbol, range_="2y"):
-    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{_yahoo_symbol(symbol)}"
+    url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
            f"?range={range_}&interval=1d&events=div,splits")
-    raw = json.loads(_get(url, UA_BROWSER))
+    BARS_GATE.acquire()  # spacing/cooldown/kill-switch before send
+    try:
+        raw = json.loads(_get(url, UA_BROWSER))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            BARS_GATE.record_429(exc.headers.get("Retry-After")
+                                 if exc.headers else None)
+        raise
     res = (raw.get("chart", {}).get("result") or [None])[0]
     if not res:
         raise RuntimeError(f"no chart result for {symbol}: {raw.get('chart',{}).get('error')}")
@@ -273,7 +408,8 @@ def fetch_all_bars(symbols, offline=False, workers=8):
             b = fetch_bars(s, offline=True)
             if b: out[s] = b
         return out
-    with ThreadPoolExecutor(max_workers=workers) as ex:
+    capped = max(1, min(workers, BARS_GATE.max_workers))
+    with ThreadPoolExecutor(max_workers=capped) as ex:
         for s, b in zip(symbols, ex.map(lambda s: fetch_bars(s, refresh=True), symbols)):
             if b: out[s] = b
     return out
@@ -283,9 +419,10 @@ def fetch_all_bars(symbols, offline=False, workers=8):
 def fetch_ticker_cik(offline=False):
     path = DATA / "sec_company_tickers.json"
     def produce():
-        raw = json.loads(_get("https://www.sec.gov/files/company_tickers.json", UA_SEC))
+        raw = json.loads(_get("https://www.sec.gov/files/company_tickers.json", sec_ua()))
         return {v["ticker"]: {"cik": v["cik_str"], "title": v["title"]} for v in raw.values()}
-    data, _ = _cache_json(path, produce, offline)
+    data, _ = _cache_json(path, produce, offline,
+                          ttl_seconds=SEC_CACHE_TTL["discovery"])
     return data or {}
 
 
@@ -295,20 +432,25 @@ def fetch_eps_facts(symbol, cik, offline=False):
     def produce():
         url = (f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}"
                f"/us-gaap/EarningsPerShareDiluted.json")
-        raw = json.loads(_get(url, UA_SEC))
+        raw = json.loads(_get(url, sec_ua()))
         return {"symbol": symbol, "cik": cik,
                 "facts": raw.get("units", {}).get("USD/shares", []),
                 "retrievedAt": datetime.now(timezone.utc).isoformat()}
     try:
-        data, _ = _cache_json(path, produce, offline)
+        data, _ = _cache_json(path, produce, offline,
+                              ttl_seconds=SEC_CACHE_TTL["facts"])
         return (data or {}).get("facts", [])
     except urllib.error.HTTPError as e:
-        if e.code == 404:  # concept not reported
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"symbol": symbol, "cik": cik, "facts": []}))
+        if e.code == 404:  # concept not reported (negative cache, TTL'd)
+            _write_json_atomic(path, {"symbol": symbol, "cik": cik,
+                                      "facts": [],
+                                      "retrievedAt": datetime.now(timezone.utc).isoformat()})
             return []
+        log.warning("SEC EPS fetch failed %s HTTP %s", symbol, e.code)
         return []
-    except Exception:
+    except Exception as exc:
+        log.warning("SEC EPS fetch failed %s (%s: %s)", symbol,
+                    type(exc).__name__, exc)
         return []
 
 
@@ -320,7 +462,7 @@ def fetch_all_eps(symbols, ticker_cik, offline=False):
         if not info:
             out[s] = []
             continue
-        cached = (DATA / "edgar" / f"{s}.json").exists()
+        cached = cache_fresh(DATA / "edgar" / f"{s}.json", SEC_CACHE_TTL["facts"])
         out[s] = fetch_eps_facts(s, info["cik"], offline=offline)
         if not cached and not offline:
             time.sleep(0.12)
@@ -337,7 +479,7 @@ def fetch_recent_8k(symbol, cik, offline=False):
     Cached per symbol. A filing is a verified event, NOT proof of catalyst."""
     path = DATA / "edgar8k" / f"{symbol}.json"
     def produce():
-        raw = json.loads(_get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", UA_SEC))
+        raw = json.loads(_get(f"https://data.sec.gov/submissions/CIK{cik:010d}.json", sec_ua()))
         f = (raw.get("filings") or {}).get("recent") or {}
         out = []
         for i, form in enumerate(f.get("form") or []):
@@ -351,9 +493,12 @@ def fetch_recent_8k(symbol, cik, offline=False):
         return {"symbol": symbol, "cik": cik, "filings8k": out,
                 "retrievedAt": datetime.now(timezone.utc).isoformat()}
     try:
-        data, _ = _cache_json(path, produce, offline)
+        data, _ = _cache_json(path, produce, offline,
+                              ttl_seconds=SEC_CACHE_TTL["metadata"])
         return (data or {}).get("filings8k", [])
-    except Exception:
+    except Exception as exc:
+        log.warning("SEC 8-K fetch failed %s (%s: %s)", symbol,
+                    type(exc).__name__, exc)
         return []
 
 
@@ -364,7 +509,7 @@ def fetch_all_8k(symbols, ticker_cik, offline=False):
         if not info:
             out[s] = []
             continue
-        cached = (DATA / "edgar8k" / f"{s}.json").exists()
+        cached = cache_fresh(DATA / "edgar8k" / f"{s}.json", SEC_CACHE_TTL["metadata"])
         out[s] = fetch_recent_8k(s, info["cik"], offline=offline)
         if not cached and not offline:
             time.sleep(0.12)

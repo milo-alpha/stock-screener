@@ -28,6 +28,7 @@ from urllib.parse import parse_qs
 
 from .edgar_archive import EdgarArchive
 from .features import KEY_13F, KEY_FORM4, PinnedFeatureEngine
+from .institutional import KEY_I
 from .fundamentals_xbrl import FundamentalsStore
 from .providers.cnn_fear_greed import FearGreedService
 from .providers.yahoo_holders import HoldersService
@@ -38,7 +39,8 @@ from .storage.securities import SecurityRegistry
 API_VERSION = "muse.api.v1"
 FLAG_ENV = "SCREENER_API_V1"
 FLAGS = ("off", "shadow", "on")
-DETAIL_INCLUDES = ("13f", "form4", "fundamentals", "holders")
+DETAIL_INCLUDES = ("13f", "form4", "fundamentals", "holders",
+                   "institutional")
 
 
 def flag_from_env(env=None):
@@ -242,7 +244,7 @@ class ApiV1:
         feats = None  # computed lazily, shared by 13f/form4 sections
         for name in include:
             try:
-                if name in ("13f", "form4"):
+                if name in ("13f", "form4", "institutional"):
                     if feats is None:
                         feats = self.features.compute_one(sid)
                     sections[name] = self._filing_section(
@@ -271,7 +273,7 @@ class ApiV1:
 
     def _filing_section(self, name, security, feats):
         sid = security["security_id"]
-        key = KEY_13F if name == "13f" else KEY_FORM4
+        key = {"13f": KEY_13F, "form4": KEY_FORM4}.get(name, KEY_I)
         feat = feats[key]
         # Latest (unpinned) feature evidence; the release-pinned
         # copy lives in the release rows / pinned_feature_releases.
@@ -281,17 +283,21 @@ class ApiV1:
                                    "no_issuer_cik",
                                    "coverage_incomplete_absence_not_evidence"):
             return make_envelope(
-                "sec13f_holdings" if name == "13f" else "form4_insider",
+                {"13f": "sec13f_holdings",
+                 "institutional": "institutional_sponsorship_i_v1"}.get(
+                     name, "form4_insider"),
                 "unavailable",
-                source="SEC EDGAR Form 13F" if name == "13f"
+                source="SEC EDGAR Form 13F" if name in ("13f", "institutional")
                 else "SEC EDGAR Form 4",
                 coverage=feat["coverage"], reason=feat["reason"],
                 security_id=sid)
         return make_envelope(
-            "sec13f_holdings" if name == "13f" else "form4_insider",
+            {"13f": "sec13f_holdings",
+             "institutional": "institutional_sponsorship_i_v1"}.get(
+                 name, "form4_insider"),
             "fresh",
             data={"feature": feat, "evidence": feat["evidence"]},
-            source="SEC EDGAR Form 13F" if name == "13f"
+            source="SEC EDGAR Form 13F" if name in ("13f", "institutional")
             else "SEC EDGAR Form 4",
             coverage=feat["coverage"], security_id=sid)
 
@@ -326,8 +332,6 @@ class ApiV1:
             security_id=sid)
 
     # ------------------------------------------------- shadow + rollback
-    _COMPARE_FIELDS = ("close", "securityId")
-
     @classmethod
     def _row_signature(cls, row):
         rs = row.get("rs") or {}

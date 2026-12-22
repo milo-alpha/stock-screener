@@ -1,6 +1,5 @@
 """Core Phase 1 rules per FSD v3.3.2. Pure functions, three-state logic."""
 from __future__ import annotations
-import math
 from math import floor, isfinite
 
 PASS, FAIL, UNKNOWN, NA = "pass", "fail", "unknown", "not_applicable"
@@ -201,9 +200,13 @@ def market_proxy(bench_closes):
 
 # ---------------------------------------------------------------- CAN SLIM
 def can_slim(*, c_eps_growth, c_reason, a_result, a_reason, is_new_high, catalyst,
-             s_rule, rs_rating, market_ok, min_eps_growth=0.25, min_rs=80):
+             s_rule, rs_rating, market_ok, min_eps_growth=0.25, min_rs=80,
+             i_result=None):
     """c_eps_growth: float|None. a_result: True/False/None.
-    is_new_high/catalyst/market_ok: True/False/None. I always unknown Phase 1."""
+    is_new_high/catalyst/market_ok: True/False/None.
+    i_result: I v1 evaluator dict (institutional.evaluate_i) or None.
+    None (shadow/off, not promoted) -> I unknown/non-blocking;
+    an enforced dict drives I pass/fail/unknown/not_applicable."""
     rules = {}
     rules["C"] = threshold_rule(c_eps_growth, min_eps_growth)
     if c_eps_growth is None:
@@ -223,7 +226,15 @@ def can_slim(*, c_eps_growth, c_reason, a_result, a_reason, is_new_high, catalys
     rules["L"] = threshold_rule(rs_rating, min_rs)
     if rs_rating is None:
         rules["L"]["reason"] = "rs_not_published_or_unranked"
-    rules["I"] = rule(UNKNOWN, reason="phase1_no_institutional_source")
+    if isinstance(i_result, dict) and i_result.get("outcome") in (
+            PASS, FAIL, UNKNOWN, NA):
+        rules["I"] = rule(i_result["outcome"],
+                          {k: i_result.get(k) for k in
+                           ("h0", "h1", "delta", "requiredGain", "version")},
+                          "H1>=20 and gain>=max(5,ceil(5% H0))",
+                          i_result.get("reason"))
+    else:
+        rules["I"] = rule(UNKNOWN, reason="i_v1_not_promoted_shadow")
     rules["M"] = rule(UNKNOWN if market_ok is None else (PASS if market_ok else FAIL),
                       {"proxy": "SPX close>SMA50>SMA200 (local proxy, not IBD market confirmation)"},
                       reason="benchmark_missing" if market_ok is None else None)
@@ -236,6 +247,8 @@ def can_slim(*, c_eps_growth, c_reason, a_result, a_reason, is_new_high, catalys
 def can_slim_label(rules: dict) -> str:
     enabled = {k: v for k, v in rules.items() if k != "I"}
     unknown_keys = [k for k, v in rules.items() if v["status"] == UNKNOWN]
+    if all(v["status"] == PASS for v in rules.values()):
+        return "完整通過"
     if all(v["status"] == PASS for v in enabled.values()):
         return "可評估項全通過；I 待補"
     if any(v["status"] == FAIL for v in rules.values()):
@@ -244,7 +257,7 @@ def can_slim_label(rules: dict) -> str:
 
 
 def grouping(rules: dict) -> str:
-    """完整通過 / 待補證據 / 不符合. Phase 1 CAN SLIM can never be 完整通過 (I unknown)."""
+    """完整通過 / 待補證據 / 不符合. 完整通過 needs I pass (enforced v1)."""
     states = [r["status"] for r in rules.values() if r["status"] != NA]
     if states and all(s == PASS for s in states):
         return "完整通過"

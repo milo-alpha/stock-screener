@@ -11,6 +11,32 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (9, """
+-- I v1 (2026-12-22): pinned feature outcomes gain not_applicable
+-- (definitively out of scope), distinct from unknown. Wrapped in
+-- BEGIN IMMEDIATE so concurrent connect() calls serialize instead
+-- of racing the table swap; re-running is idempotent.
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS pinned_features_v2 (
+    feature_set_id TEXT NOT NULL
+        REFERENCES pinned_feature_sets(feature_set_id),
+    security_id TEXT NOT NULL,
+    symbol TEXT,
+    feature_key TEXT NOT NULL,
+    outcome TEXT NOT NULL
+        CHECK (outcome IN ('pass','fail','unknown','not_applicable')),
+    reason TEXT,
+    value_json TEXT,
+    evidence_json TEXT NOT NULL,
+    coverage_json TEXT NOT NULL,
+    PRIMARY KEY (feature_set_id, security_id, feature_key)
+);
+INSERT OR IGNORE INTO pinned_features_v2
+    SELECT * FROM pinned_features;
+DROP TABLE pinned_features;
+ALTER TABLE pinned_features_v2 RENAME TO pinned_features;
+COMMIT;
+"""),
     (8, """
 -- H2-H5 institutional holdings operations (2026-12-21): audit
 -- trails for reconciliation, Yahoo scheduler runs and drills.

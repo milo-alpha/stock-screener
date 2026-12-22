@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-stock-screener"
+version = "0.1.0"
+description = "US stock screener engine: Minervini/CAN SLIM-style rules, patterns, SEC 13F institutional sponsorship (shadow v1)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.0",
+    "requests>=2.31",
+]
+
+[project.scripts]
+screener = "screener.__main__:main"
+
+[tool.setuptools]
+packages = ["screener", "screener.providers", "screener.storage"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

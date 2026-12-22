@@ -18,9 +18,11 @@ semantics: positive evidence can pass on incomplete coverage, but
 absence only fails when a coverage watermark proves completeness;
 missing mapping, quarantined amendments, a too-small comparable
 panel, or a corporate-action-sized delta are ``unknown``, never
-guessed. These features are descriptive screening conditions only:
-CAN SLIM I stays unknown/non-blocking and no I pass is opened
-(Karlos/Sol ruling, 2026-12-19).
+guessed. Since 2026-12-22 the pinned set also carries
+``i.public_13f_broadening.v1`` (institutional.evaluate_i) in shadow
+mode by default: computed and pinned, but CAN SLIM I stays
+unknown/non-blocking until I_V1_MODE=enforced after promotion
+gates. Ownership-%/top-1 are nullable diagnostics, never gates.
 
 A pinned set is content-addressed (cutoff + config + evidence) and
 immutable in SQLite; publishing a release binds release -> set.
@@ -28,16 +30,18 @@ Reads never fetch: everything comes from the Phase 4 archive.
 """
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 
 from .edgar_archive import EdgarArchive, _date, _epoch
+from .institutional import KEY_I, evaluate_i, ledger_for_rows, mode_from_env
 from .storage.envelopes import coverage as coverage_dict
 from .storage.securities import SecurityRegistry
 
 FEATURE_VERSION = "muse.pinned_features.v1"
 KEY_13F = "sec13f_qoq_broadening"
 KEY_FORM4 = "form4_insider_buying_90d"
+NA = "not_applicable"
 PASS, FAIL, UNKNOWN = "pass", "fail", "unknown"
 
 
@@ -56,6 +60,9 @@ class FeatureConfig:
     artifact_dominance: float = 0.90
     form4_window_days: int = 90
     form4_min_purchase_owners: int = 2
+    # I v1 mode: off|shadow|enforced (env I_V1_MODE, default shadow)
+    i_mode: str = field(default_factory=mode_from_env)
+    i_diagnostics: bool = True
 
 
 def aggregate_all(outcomes):
@@ -254,6 +261,7 @@ class PinnedFeatureEngine:
             "panelPriorManagerCount": len(panel_pri),
             "panelDelta": delta,
             "managersReported": len(cur["effective"]),
+            "priorManagersReported": len(pri["effective"]),
             "managersQuarantined": quarantined,
             "quarantineRatio": round(q_ratio, 6),
             "cusips": sorted(cusips), "figis": sorted(figis),
@@ -280,6 +288,46 @@ class PinnedFeatureEngine:
             reason = None
         return {**base, "outcome": outcome, "value": delta,
                 "reason": reason, "coverage": cov, "evidence": evidence}
+
+    def _feature_i(self, security, panel, f13):
+        """I v1 from the same comparable-panel evidence as KEY_13F.
+
+        Evidence gates (mapping/periods/panel/quarantine/artifact)
+        propagate as unknown with the same reason -- VYLR/XOM reach
+        unknown via general rules, never hardcoded tickers.
+        """
+        ev = f13.get("evidence") or {}
+        mode = self.config.i_mode
+        gate_reason = f13["reason"] if f13["outcome"] == UNKNOWN else None
+        result = evaluate_i(
+            h0=ev.get("panelPriorManagerCount"),
+            h1=ev.get("panelManagerCount"),
+            cohort_resolved=ev.get("comparablePanelManagers"),
+            cohort_reference=max(ev.get("managersReported") or 0,
+                                 ev.get("priorManagersReported") or 0)
+            or None,
+            evidence_reason=gate_reason,
+            diagnostics_enabled=self.config.i_diagnostics)
+        if mode == "off":
+            outcome, reason = UNKNOWN, "i_v1_off"
+        else:
+            outcome, reason = result["outcome"], result["reason"]
+        return {"key": KEY_I, "version": result["version"],
+                "descriptiveOnly": mode != "enforced",
+                "canSlimI": ("enforced" if mode == "enforced"
+                             else "unknown_non_blocking_shadow"),
+                "mode": mode,
+                "threshold": "H1>=20 and H1-H0>=max(5,ceil(5% H0)) "
+                             "on comparable cohort (>=95% resolution)",
+                "outcome": outcome, "value": result["delta"],
+                "reason": reason, "coverage": f13["coverage"],
+                "evidence": {**ev, "h0": result["h0"],
+                             "h1": result["h1"],
+                             "requiredGain": result["requiredGain"],
+                             "cohortResolved": result["cohortResolved"],
+                             "cohortReference": result["cohortReference"],
+                             "diagnostics": result["diagnostics"],
+                             "shadowOutcome": result["outcome"]}}
 
     def _feature_form4(self, security, cutoff):
         cfg = self.config
@@ -343,6 +391,8 @@ class PinnedFeatureEngine:
         per_security, summary = {}, {
             KEY_13F: {PASS: 0, FAIL: 0, UNKNOWN: 0},
             KEY_FORM4: {PASS: 0, FAIL: 0, UNKNOWN: 0},
+            KEY_I: {PASS: 0, FAIL: 0, UNKNOWN: 0, NA: 0},
+            "iMode": self.config.i_mode,
             "rows": len(rows), "mapped13f": 0,
             "currentPeriod": panel["currentPeriod"],
             "priorPeriod": panel["priorPeriod"],
@@ -358,17 +408,22 @@ class PinnedFeatureEngine:
                         "value": None, "reason": "unregistered_security",
                         "coverage": coverage_dict(expected=1, actual=0),
                         "evidence": {"symbol": row.get("symbol")}}
-                    for k in (KEY_13F, KEY_FORM4)}
+                    for k in (KEY_13F, KEY_FORM4, KEY_I)}
                 per_security[row.get("symbol")] = feats
             else:
-                feats = {KEY_13F: self._feature_13f(security, panel),
-                         KEY_FORM4: self._feature_form4(security, cutoff)}
+                f13 = self._feature_13f(security, panel)
+                feats = {KEY_13F: f13,
+                         KEY_FORM4: self._feature_form4(security, cutoff),
+                         KEY_I: self._feature_i(security, panel, f13)}
                 per_security[sid] = feats
             for key, feat in feats.items():
                 summary[key][feat["outcome"]] += 1
                 if key == KEY_13F and feat["reason"] != \
                         "no_cusip_figi_mapping":
                     summary["mapped13f"] += 1
+        summary["iLedger"] = ledger_for_rows(
+            [f[KEY_I] for f in per_security.values()],
+            expected=len(rows))
         return per_security, summary
 
     def compute_one(self, security_id, cutoff=None):
@@ -428,18 +483,36 @@ class PinnedFeatureEngine:
                 "version": FEATURE_VERSION,
                 "cutoffAt": summary["cutoffAt"],
                 "features": feats}
-            # Evidence line only: I status itself never changes.
+            # Shadow/off: I status never changes (non-blocking).
+            # Enforced: I outcome drives the rule + label/group.
             evidence = (row.get("can_slim") or {}).get("evidence")
             if isinstance(evidence, dict):
-                f13 = feats[KEY_13F]
+                f13, fi = feats[KEY_13F], feats[KEY_I]
+                enforced = self.config.i_mode == "enforced"
                 evidence["I"] = {
-                    "status": UNKNOWN,
-                    "reason": "descriptive_only_no_i_pass",
+                    "status": fi["outcome"] if enforced else UNKNOWN,
+                    "reason": (fi["reason"] if enforced
+                               else "i_v1_shadow_not_promoted"),
+                    "shadowOutcome": fi["evidence"].get("shadowOutcome"),
+                    "mode": self.config.i_mode,
                     "pinnedFeature": {
+                        "key": KEY_I, "outcome": fi["outcome"],
+                        "panelDelta": fi["value"],
+                        "reason": fi["reason"],
+                        "featureSetId": set_id},
+                    "descriptiveFeature": {
                         "key": KEY_13F, "outcome": f13["outcome"],
                         "panelDelta": f13["value"],
-                        "reason": f13["reason"],
-                        "featureSetId": set_id}}
+                        "reason": f13["reason"]}}
+                if enforced and isinstance(row.get("can_slim"), dict):
+                    cs = row["can_slim"]
+                    if isinstance(cs.get("rules"), dict):
+                        cs["rules"]["I"] = fi["outcome"]
+                    if isinstance(cs.get("rule_reasons"), dict):
+                        if fi["reason"]:
+                            cs["rule_reasons"]["I"] = fi["reason"]
+                        else:
+                            cs["rule_reasons"].pop("I", None)
         return {"featureSetId": set_id, "summary": summary}
 
     def bind_release(self, release_id, feature_set_id):
