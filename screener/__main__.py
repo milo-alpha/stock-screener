@@ -103,11 +103,30 @@ def main():
                          help="P4: DEF 14A beneficial-ownership "
                               "pilot extraction")
     odp.add_argument("--limit", type=int, default=50)
+    odp.add_argument("--offset", type=int, default=0)
     ort = sub.add_parser("ownership-retention",
                          help="P5: retention inventory / trim "
                               "(dry-run unless --trim)")
     ort.add_argument("--trim", action="store_true")
     ort.add_argument("--keep-quarters", type=int, default=8)
+    for _name, _help in (
+            ("ownership-baseline", "R0: baseline manifest"),
+            ("ownership-crosswalk", "R1: series->manager crosswalk"),
+            ("ownership-audit", "R2: conflict audit frame+sample"),
+            ("ownership-def14a-dispositions",
+             "R3: DEF 14A dispositions for full universe"),
+            ("ownership-zip-archive",
+             "R4: ZIP archive inventory/trim (dry-run unless --trim)"),
+            ("ownership-benchmark", "R5: materialize/read benchmark"),
+            ("ownership-13dg", "R7: SC 13D/G pilot")):
+        _p = sub.add_parser(_name, help=_help)
+        if _name == "ownership-zip-archive":
+            _p.add_argument("--trim", action="store_true")
+        if _name == "ownership-13dg":
+            _p.add_argument("--limit", type=int, default=None)
+            _p.add_argument("--offset", type=int, default=0)
+        if _name == "ownership-crosswalk":
+            _p.add_argument("zips", nargs="*")
     pp = sub.add_parser("pit-parity",
                         help="PIT parity: archive effective-accession "
                              "resolution vs independent reference")
@@ -319,7 +338,11 @@ def main():
                     "ownership-materialize", "ownership-read",
                     "ownership-export", "ownership-nport-ingest",
                     "ownership-nport-bulk", "ownership-form4-bulk",
-                    "ownership-def14a-pilot", "ownership-retention"):
+                    "ownership-def14a-pilot", "ownership-retention",
+            "ownership-baseline", "ownership-crosswalk",
+            "ownership-audit", "ownership-def14a-dispositions",
+            "ownership-zip-archive", "ownership-benchmark",
+            "ownership-13dg"):
         from .storage import connect
         from .storage.clock import system_clock
         from . import ownership as OWN
@@ -360,13 +383,53 @@ def main():
             from .insider import def14a_pilot
             universe, _r = OWN._default_universe(conn, system_clock)
             out = def14a_pilot(conn, system_clock, universe,
-                               limit=args.limit)
+                               limit=args.limit, offset=args.offset)
         elif args.cmd == "ownership-retention":
             out = OWN.retention_trim(
                 conn, system_clock,
                 keep_quarters=args.keep_quarters,
                 dry_run=not args.trim)
             out["inventory"] = OWN.retention_inventory(conn)
+        elif args.cmd.startswith("ownership-") and args.cmd in (
+                "ownership-baseline", "ownership-crosswalk",
+                "ownership-audit", "ownership-def14a-dispositions",
+                "ownership-zip-archive", "ownership-benchmark",
+                "ownership-13dg"):
+            from . import ownership_r as OR
+            if args.cmd == "ownership-baseline":
+                out = OR.baseline_manifest(conn)
+            elif args.cmd == "ownership-crosswalk":
+                zips = args.zips or [
+                    "data/downloads/2026q2_nport.zip",
+                    "data/downloads/2026q3_nport.zip"]
+                zips = [z for z in zips if Path(z).exists()]
+                if not args.zips and conn.execute(
+                        "SELECT COUNT(*) FROM nport_series_assets"
+                        ).fetchone()[0]:
+                    zips = []  # assets already extracted
+                out = {"assets": OR.extract_series_assets(
+                    conn, system_clock, zips) if zips else None,
+                    "crosswalk": OR.build_crosswalk(
+                        conn, system_clock)}
+            elif args.cmd == "ownership-audit":
+                out = OR.conflict_audit_frame(conn, system_clock)
+            elif args.cmd == "ownership-def14a-dispositions":
+                universe, _r = OWN._default_universe(
+                    conn, system_clock)
+                out = OR.def14a_dispositions(conn, universe)
+                out.pop("tickers", None)
+            elif args.cmd == "ownership-zip-archive":
+                out = OR.zip_archive_trim(
+                    conn, system_clock, dry_run=not args.trim)
+            elif args.cmd == "ownership-benchmark":
+                out = OR.materialize_benchmark(conn, system_clock)
+            else:
+                universe, _r = OWN._default_universe(
+                    conn, system_clock)
+                out = OR.schedule13dg_pilot(
+                    conn, system_clock, universe,
+                    limit_issuers=args.limit,
+                    offset_issuers=args.offset)
         elif args.cmd == "ownership-nport-ingest":
             raw = json.loads(Path(args.file).read_text())
             records = raw if isinstance(raw, list) else raw["records"]

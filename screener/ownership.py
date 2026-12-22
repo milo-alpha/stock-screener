@@ -956,10 +956,35 @@ def materialize_ownership(conn, clock, universe=None, period=None,
     holdings = {per: defaultdict(lambda: defaultdict(float))
                 for per in trend_periods}
     breadth = {}
+    # R5: pinned aggregate cache. First materialize scans the
+    # 4 periods and stores universe holdings + breadth keyed by
+    # (period, cutoff, wanted-cusip-set hash); repeats load the
+    # aggregate instead of rescanning ~14M holdings rows.
+    # Payload is identical either way (asserted in tests).
+    wanted_hash = hashlib.sha256(
+        ",".join(sorted(wanted)).encode()).hexdigest()
+    agg_ready = all(
+        conn.execute(
+            "SELECT 1 FROM ownership_agg_meta WHERE "
+            "period_of_report=? AND cutoff_at=? AND wanted_hash=?",
+            (per, cutoff_epoch, wanted_hash)).fetchone()
+        for per in trend_periods if per)
+    if agg_ready:
+        for per in trend_periods:
+            for cusip, manager, shares in conn.execute(
+                    "SELECT cusip,manager_cik,shares FROM "
+                    "ownership_holdings_agg WHERE "
+                    "period_of_report=? AND cutoff_at=?",
+                    (per, cutoff_epoch)):
+                holdings[per][cusip][manager] += float(shares)
+        breadth = {m: b for m, b in conn.execute(
+            "SELECT manager_cik,breadth FROM ownership_breadth_agg "
+            "WHERE period_of_report=? AND cutoff_at=?",
+            (period, cutoff_epoch))}
     old_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
     conn.execute("PRAGMA cache_size=-262144")
     try:
-        for per in trend_periods:
+        for per in ([] if agg_ready else trend_periods):
             accs = {a for accs_ in eff_by_period[per].values()
                     for a in accs_}
             if per is None:
@@ -986,6 +1011,40 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                 breadth = {m: len(c) for m, c in books.items()}
     finally:
         conn.execute(f"PRAGMA cache_size={int(old_cache)}")
+    if not agg_ready:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for per in trend_periods:
+                if not per:
+                    continue
+                conn.execute(
+                    "DELETE FROM ownership_holdings_agg WHERE "
+                    "period_of_report=? AND cutoff_at=?",
+                    (per, cutoff_epoch))
+                conn.executemany(
+                    "INSERT INTO ownership_holdings_agg VALUES "
+                    "(?,?,?,?,?)",
+                    [(per, cutoff_epoch, cusip, manager, shares)
+                     for cusip, by_mgr in holdings[per].items()
+                     for manager, shares in by_mgr.items()])
+                conn.execute(
+                    "INSERT INTO ownership_agg_meta VALUES "
+                    "(?,?,?,?) ON CONFLICT(period_of_report,"
+                    "cutoff_at) DO UPDATE SET wanted_hash="
+                    "excluded.wanted_hash,built_at=excluded.built_at",
+                    (per, cutoff_epoch, wanted_hash, clock()))
+            conn.execute(
+                "DELETE FROM ownership_breadth_agg WHERE "
+                "period_of_report=? AND cutoff_at=?",
+                (period, cutoff_epoch))
+            conn.executemany(
+                "INSERT INTO ownership_breadth_agg VALUES (?,?,?,?)",
+                [(period, cutoff_epoch, m, b)
+                 for m, b in breadth.items()])
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
     names, dim_period = _manager_names(conn, period)
 
     evidence_by_manager = {}
@@ -1030,7 +1089,7 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                          "qualityFinding": quality_finding_v2(None),
                          "mandate": None, "trend4q": None,
                          "fundLens": None, "insider": None,
-                         "def14a": None})
+                         "def14a": None, "schedule13dg": None})
             continue
 
         def union(per):
@@ -1102,6 +1161,8 @@ def materialize_ownership(conn, clock, universe=None, period=None,
         fund_lens = fund_lens_block(conn, cusips)
         insider = insider_block(conn, u.get("issuerCik"), period)
         def14a = def14a_block(conn, u.get("issuerCik"), period)
+        from .ownership_r import schedule13dg_block
+        s13dg = schedule13dg_block(conn, u.get("issuerCik"))
         if not mandate["doubleCountGuard"]["reconciles"]:
             raise AssertionError(
                 f"double-count guard failed for {u['symbol']}")
@@ -1120,6 +1181,10 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                 summary_counts["insiderCluster"] += 1
         if def14a["status"] == "parsed":
             summary_counts["def14aParsed"] += 1
+        if s13dg["status"] == "known" and s13dg.get("filings"):
+            summary_counts["schedule13dgKnown"] += 1
+            if s13dg["filings"][0].get("percentOfClass") is not None:
+                summary_counts["schedule13dgPctParsed"] += 1
         rows.append({
             **base, "status": "known" if cur_shares else "unknown",
             "reason": None if cur_shares else "no_reported_holders",
@@ -1133,7 +1198,7 @@ def materialize_ownership(conn, clock, universe=None, period=None,
             "never clamped" if inst_pct is not None else None,
             "mandate": mandate, "trend4q": trend,
             "fundLens": fund_lens, "insider": insider,
-            "def14a": def14a})
+            "def14a": def14a, "schedule13dg": s13dg})
 
     mandate_manager_counts = Counter(
         m["mandateContext"] for m in mandate_by_manager.values())

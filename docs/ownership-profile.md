@@ -109,3 +109,12 @@ composition, broad-book badge) labelled display-only.
   2025-12-31 / 2026-03-31 periods.
 
 All diagnostic-only; I v1 byte-unchanged, never gated/ranked.
+
+## R1–R8 (2026-12-23)
+
+See `docs/ownership-r1-r8.md`: baseline manifest, series→manager
+crosswalk (evidence still 0, mandate unknown), conflict audit
+frame/sample, DEF 14A full-universe dispositions (321/179/18),
+ZIP archive trim (923MB), materialize agg cache (8m38s→27s),
+hosting design doc (no deploy), 13D/G pilot (515 issuers),
+I v2 preregistration (no enforcement).

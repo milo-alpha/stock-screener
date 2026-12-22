@@ -11,6 +11,88 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (13, """
+-- Ownership R1-R8 (2026-12-23): series->manager crosswalk +
+-- series net assets, conflict audit sample, 13D/G pilot.
+-- Diagnostic-only; I v1 untouched. Containment tier is a
+-- candidate, never a mandate label.
+CREATE TABLE IF NOT EXISTS nport_series_assets (
+    series_id TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    registrant_cik INTEGER,
+    registrant_name TEXT,
+    series_name TEXT,
+    net_assets REAL,
+    total_assets REAL,
+    accession TEXT,
+    filed_date TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (series_id, period_end)
+);
+CREATE TABLE IF NOT EXISTS series_manager_crosswalk (
+    registrant_cik INTEGER NOT NULL,
+    registrant_name TEXT,
+    series_count INTEGER,
+    manager_cik INTEGER,
+    manager_name TEXT,
+    tier TEXT NOT NULL,
+    containment REAL,
+    registrant_net_assets REAL,
+    index_named_net_assets REAL,
+    index_named_share REAL,
+    coverage_ratio REAL,
+    nport_period_end TEXT,
+    nport_filed_date TEXT,
+    period_of_report TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (registrant_cik, period_of_report)
+);
+CREATE TABLE IF NOT EXISTS conflict_audit_sample (
+    run_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    stratum TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL,
+    label TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (run_id, symbol)
+);
+CREATE TABLE IF NOT EXISTS ownership_holdings_agg (
+    period_of_report TEXT NOT NULL,
+    cutoff_at REAL NOT NULL,
+    cusip TEXT NOT NULL,
+    manager_cik INTEGER NOT NULL,
+    shares REAL NOT NULL,
+    PRIMARY KEY (period_of_report, cutoff_at, cusip, manager_cik)
+);
+CREATE TABLE IF NOT EXISTS ownership_breadth_agg (
+    period_of_report TEXT NOT NULL,
+    cutoff_at REAL NOT NULL,
+    manager_cik INTEGER NOT NULL,
+    breadth INTEGER NOT NULL,
+    PRIMARY KEY (period_of_report, cutoff_at, manager_cik)
+);
+CREATE TABLE IF NOT EXISTS ownership_agg_meta (
+    period_of_report TEXT NOT NULL,
+    cutoff_at REAL NOT NULL,
+    wanted_hash TEXT NOT NULL,
+    built_at REAL NOT NULL,
+    PRIMARY KEY (period_of_report, cutoff_at)
+);
+CREATE TABLE IF NOT EXISTS schedule13dg_observations (
+    issuer_cik INTEGER NOT NULL,
+    symbol TEXT,
+    form TEXT,
+    accession TEXT NOT NULL,
+    filed_date TEXT,
+    percent_of_class REAL,
+    reporting_person TEXT,
+    parse_status TEXT NOT NULL,
+    reason TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (issuer_cik, accession)
+);
+"""),
     (12, """
 -- Ownership P1-P6 (2026-12-23): N-PORT fund lens + mandate
 -- registry, Form 4 owner roles, DEF 14A pilot observations,

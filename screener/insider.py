@@ -268,6 +268,7 @@ def parse_def14a_group(html_text):
 
 
 def def14a_pilot(conn, clock, issuers, fetcher=None, limit=50,
+                 offset=0,
                  cache_dir=None):
     """Latest DEF 14A per pilot issuer via EDGAR submissions.
 
@@ -286,7 +287,7 @@ def def14a_pilot(conn, clock, issuers, fetcher=None, limit=50,
     results = {"attempted": 0, "parsed": 0, "unknown": 0,
                "noProxy": 0, "errors": 0}
     now = clock()
-    for issuer in issuers[:limit]:
+    for issuer in issuers[offset:offset + limit]:
         cik = issuer.get("issuerCik") or issuer.get("issuer_cik")
         if not cik:
             continue
