@@ -91,6 +91,23 @@ def main():
                          help="ingest N-PORT mandate evidence JSON "
                               "(metadata only, never holdings)")
     onp.add_argument("file")
+    onb = sub.add_parser("ownership-nport-bulk",
+                         help="P1: ingest SEC N-PORT bulk ZIP "
+                              "(universe CUSIPs, fund lens)")
+    onb.add_argument("zips", nargs="+")
+    of4 = sub.add_parser("ownership-form4-bulk",
+                         help="P4: ingest SEC form345 bulk ZIP "
+                              "(universe issuers)")
+    of4.add_argument("zips", nargs="+")
+    odp = sub.add_parser("ownership-def14a-pilot",
+                         help="P4: DEF 14A beneficial-ownership "
+                              "pilot extraction")
+    odp.add_argument("--limit", type=int, default=50)
+    ort = sub.add_parser("ownership-retention",
+                         help="P5: retention inventory / trim "
+                              "(dry-run unless --trim)")
+    ort.add_argument("--trim", action="store_true")
+    ort.add_argument("--keep-quarters", type=int, default=8)
     pp = sub.add_parser("pit-parity",
                         help="PIT parity: archive effective-accession "
                              "resolution vs independent reference")
@@ -300,7 +317,9 @@ def main():
         return
     if args.cmd in ("ownership-dimension", "ownership-xbrl-fetch",
                     "ownership-materialize", "ownership-read",
-                    "ownership-export", "ownership-nport-ingest"):
+                    "ownership-export", "ownership-nport-ingest",
+                    "ownership-nport-bulk", "ownership-form4-bulk",
+                    "ownership-def14a-pilot", "ownership-retention"):
         from .storage import connect
         from .storage.clock import system_clock
         from . import ownership as OWN
@@ -322,6 +341,32 @@ def main():
                 prior_period=args.prior_period, cutoff=args.cutoff)
         elif args.cmd == "ownership-read":
             out = OWN.read_ownership(conn, args.symbol)
+        elif args.cmd == "ownership-nport-bulk":
+            from .nport import ingest_nport_zip
+            cusips = [r[0] for r in conn.execute(
+                "SELECT DISTINCT id_value FROM security_identifiers "
+                "WHERE id_type='cusip'")]
+            out = {"status": "ok", "results": [
+                ingest_nport_zip(conn, system_clock, z, cusips)
+                for z in args.zips]}
+        elif args.cmd == "ownership-form4-bulk":
+            from .insider import ingest_form345_zip
+            universe, _r = OWN._default_universe(conn, system_clock)
+            ciks = [u["issuerCik"] for u in universe]
+            out = {"status": "ok", "results": [
+                ingest_form345_zip(conn, system_clock, z, ciks)
+                for z in args.zips]}
+        elif args.cmd == "ownership-def14a-pilot":
+            from .insider import def14a_pilot
+            universe, _r = OWN._default_universe(conn, system_clock)
+            out = def14a_pilot(conn, system_clock, universe,
+                               limit=args.limit)
+        elif args.cmd == "ownership-retention":
+            out = OWN.retention_trim(
+                conn, system_clock,
+                keep_quarters=args.keep_quarters,
+                dry_run=not args.trim)
+            out["inventory"] = OWN.retention_inventory(conn)
         elif args.cmd == "ownership-nport-ingest":
             raw = json.loads(Path(args.file).read_text())
             records = raw if isinstance(raw, list) else raw["records"]

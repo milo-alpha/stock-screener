@@ -11,6 +11,71 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (12, """
+-- Ownership P1-P6 (2026-12-23): N-PORT fund lens + mandate
+-- registry, Form 4 owner roles, DEF 14A pilot observations,
+-- retention log. All diagnostic-only; I v1 untouched. N-PORT
+-- holdings are a separate non-additive lens, never summed with
+-- 13F shares.
+CREATE TABLE IF NOT EXISTS nport_series (
+    series_id TEXT PRIMARY KEY,
+    registrant_cik INTEGER,
+    registrant_name TEXT,
+    series_name TEXT,
+    mandate_bucket TEXT NOT NULL DEFAULT 'unclassified',
+    mandate_evidence TEXT,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nport_holdings_agg (
+    series_id TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    cusip TEXT NOT NULL,
+    shares REAL,
+    value_usd REAL,
+    accession TEXT,
+    filed_date TEXT,
+    PRIMARY KEY (series_id, period_end, cusip)
+);
+CREATE INDEX IF NOT EXISTS nport_holdings_cusip
+    ON nport_holdings_agg(cusip, period_end);
+CREATE TABLE IF NOT EXISTS mandate_registry (
+    manager_cik INTEGER PRIMARY KEY,
+    bucket TEXT NOT NULL,
+    source TEXT NOT NULL,
+    evidence_date TEXT,
+    note TEXT,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS form4_owners (
+    accession TEXT NOT NULL,
+    owner_cik INTEGER,
+    owner_name TEXT,
+    is_director INTEGER,
+    is_officer INTEGER,
+    is_ten_percent_owner INTEGER,
+    officer_title TEXT,
+    PRIMARY KEY (accession, owner_cik, owner_name)
+);
+CREATE TABLE IF NOT EXISTS def14a_observations (
+    issuer_cik INTEGER NOT NULL,
+    accession TEXT NOT NULL,
+    filed_date TEXT,
+    group_shares REAL,
+    group_pct REAL,
+    holders_json TEXT NOT NULL DEFAULT '[]',
+    parse_status TEXT NOT NULL,
+    reason TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (issuer_cik, accession)
+);
+CREATE TABLE IF NOT EXISTS retention_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    detail_json TEXT NOT NULL,
+    bytes_reclaimed INTEGER,
+    created_at REAL NOT NULL
+);
+"""),
     (11, """
 -- Ownership profile Phase 0-2 + mandate proxy (2026-12-22):
 -- display-only diagnostic blocks, never a CAN SLIM gate.

@@ -78,3 +78,34 @@ composition, broad-book badge) labelled display-only.
 - Retention: bulk ZIPs (~100MB/quarter) are the source of
   truth; the manager dimension + materialized runs are small.
   Parsed raw rows remain the trim candidate, not the ZIPs.
+
+## P1–P6 (2026-12-23, Karlos: implement all, Neon scripting)
+
+- **P1 N-PORT** — SEC bulk ZIPs streamed, universe CUSIPs only,
+  per-series aggregate + series dimension. Index bucket only on
+  explicit "index" in series name (labelled evidence tier);
+  rest `unclassified`, never assumed active. Fund lens is
+  non-additive with 13F. Mandate registry table requires
+  source+date per entry; manager mandate evidence still
+  fail-closed without coverage-mapped evidence.
+- **P2 denominator** — strict exact/≤7d field unchanged;
+  separate labelled `approx_preceding_8_30d` tier +
+  `institutionalPctApprox`, blocked by intervening >5% shares
+  change. 31–90d remains unknown (audit only).
+- **P3 conflict v2** — reason-coded material-conflict finding;
+  legacy flag retained for comparison. Starting thresholds,
+  blinded precision/recall audit not yet run.
+- **P4 insider** — SEC form345 bulk ingest (universe issuers),
+  cluster shadow ≥3 officers/directors priced P/30d with
+  14/30/60 grid; DEF 14A pilot group-row extraction, typed
+  unknown on ambiguity, staleness labelled.
+- **P5 retention** — inventory + trim (dry-run default): parsed
+  raw only beyond 8 hot quarters with aggregate present;
+  ZIPs/dimension/aggregates permanent; download copies removed
+  only when content-archived.
+- **P6 4Q trend** — holder-count direction score [-3,3] + raw
+  counts over last 4 quarter-ends; missing quarter = unknown.
+  Backfill windows Dec25–Feb26 + Mar–May26 ingested for
+  2025-12-31 / 2026-03-31 periods.
+
+All diagnostic-only; I v1 byte-unchanged, never gated/ranked.

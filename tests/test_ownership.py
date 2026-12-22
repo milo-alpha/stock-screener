@@ -146,8 +146,14 @@ class DenominatorTest(unittest.TestCase):
         self.assertTrue(out["approximate"])
 
     def test_stale_later_and_unfiled_rejected(self):
+        # P2: 10d prior is the labelled approx tier, never strict.
+        out = OWN.select_denominator(
+            [self.fact(period_end="2026-09-20")], PERIOD, CUTOFF)
+        self.assertEqual(out["denominatorTier"],
+                         "approx_preceding_8_30d")
+        self.assertEqual(out["ageDays"], 10)
         for facts in (
-                [self.fact(period_end="2026-09-20")],   # >7d prior
+                [self.fact(period_end="2026-08-20")],   # >30d prior
                 [self.fact(period_end="2026-10-23")],   # cover-page later
                 [self.fact(filed_at=_epoch("2026-12-15"))]):  # PIT
             out = OWN.select_denominator(facts, PERIOD, CUTOFF)

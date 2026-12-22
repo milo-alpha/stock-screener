@@ -479,8 +479,7 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
 - Dead stubs removed (`fundamentals.py`, `edgar_thin.py`,
   `sentiment.py`, `core/`); `pyproject.toml` declares dependencies;
   scan builds one DataFrame per symbol.
-- Deferred honestly: HK/crypto/commodity, MTF, Form 4 live ingest,
-  6-quarter 13F backfill (operator decision), panel hosting.
+- Deferred honestly: HK/crypto/commodity, MTF, panel hosting.
 
 ## Ownership profile Phase 0-2 + mandate proxy (2026-12-22)
 - `screener/ownership.py` (migration 11): display-only diagnostic
@@ -501,3 +500,24 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
   API detail `include=ownership` serves the pinned run only.
 - Spec/limits: `docs/ownership-profile.md`. No N-PORT evidence
   ingested yet, so mandate composition is honestly unknown.
+
+## Ownership P1-P6 (2026-12-23)
+- P1 N-PORT bulk (2026Q2+Q3 filing windows): 13,200 series,
+  736 index-named (`index_tracking`, explicit-name evidence),
+  rest unclassified (never assumed active); fund lens 514/518,
+  non-additive with 13F. Manager mandate still unknown:
+  no coverage-mapped N-PORT evidence (registry table ready).
+- P2 denominator approx 8-30d labelled tier: +16 tickers
+  (strict 246/518 unchanged, approx separate field).
+- P3 conflict v2 material-only (legacy 498/514 retained for
+  comparison; v2 calibrated thresholds, audit owed).
+- P4 form345 bulk Q2+Q3 2026: 38,806 transactions universe
+  issuers, insider known 475/518, cluster shadow 1; DEF 14A
+  pilot 32/50 parsed, 18 typed unknown.
+- P5 retention inventory/trim: 8-quarter recoverable policy;
+  download copies removed only when content-archived.
+- P6 backfill 2025-12-31 + 2026-03-31 market-wide 13F
+  (3.26M + 3.32M rows); 4Q trend known 514/518.
+- CLI: `ownership-nport-bulk`, `ownership-form4-bulk`,
+  `ownership-def14a-pilot`, `ownership-retention [--trim]`.
+  Run `own-0ffecea058c85249`; conflict v2 material 20/514.

@@ -58,7 +58,7 @@ from pathlib import Path
 from .edgar_archive import DEFAULT_RAW_DIR, EdgarArchive, _epoch
 from .sec13f_bulk import _period_iso
 
-VERSION = "ownership_profile.v1"
+VERSION = "ownership_profile.v2"
 DEADBAND = 0.05
 CONFLICT_MIN_ACTIVE = 10
 CONFLICT_MIN_SIDE_SHARE = 0.35
@@ -69,6 +69,7 @@ NPORT_MAX_STALENESS_DAYS = 180
 PASSIVE_AUM_SHARE = 0.90
 ACTIVE_AUM_SHARE = 0.10
 DENOM_MAX_PRECEDING_DAYS = 7
+DENOM_APPROX_MAX_DAYS = 30  # P2 labelled approx tier 8-30d
 SHARES_CONCEPTS = (("us-gaap", "CommonStockSharesOutstanding"),
                    ("dei", "EntityCommonStockSharesOutstanding"))
 MANDATE_STATES = ("known_passive", "known_active", "known_mixed",
@@ -280,7 +281,8 @@ def select_denominator(facts, period_of_report, cutoff_epoch,
     timestamp = unknown. Multi-class issuers = unknown (XBRL
     total is not class-specific).
     """
-    base = {"status": "unknown", "sharesOutstanding": None,
+    base = {"status": "unknown", "denominatorTier": "unknown",
+            "ageDays": None, "sharesOutstanding": None,
             "concept": None, "taxonomy": None, "periodEnd": None,
             "filedAt": None, "accession": None, "form": None,
             "approximate": False, "reason": None}
@@ -295,8 +297,12 @@ def select_denominator(facts, period_of_report, cutoff_epoch,
     if not usable:
         return {**base, "reason": "no_xbrl_shares_outstanding_facts"}
     period = _d(period_of_report)
-    for approximate, lo, hi in ((False, 0, 0),
-                                (True, 1, DENOM_MAX_PRECEDING_DAYS)):
+    for approximate, lo, hi, tier in (
+            (False, 0, 0, "strict_exact"),
+            (True, 1, DENOM_MAX_PRECEDING_DAYS,
+             "strict_preceding_7d"),
+            (True, DENOM_MAX_PRECEDING_DAYS + 1,
+             DENOM_APPROX_MAX_DAYS, "approx_preceding_8_30d")):
         for taxonomy, concept in SHARES_CONCEPTS:
             cands = [f for f in usable
                      if f.get("taxonomy") == taxonomy
@@ -314,7 +320,22 @@ def select_denominator(facts, period_of_report, cutoff_epoch,
                 return {**base,
                         "reason": "conflicting_shares_outstanding_facts"}
             f = latest[0]
+            if tier == "approx_preceding_8_30d":
+                # P2 guard: an intervening shares fact that moved
+                # >5% (split/issuance/buyback signal) blocks the
+                # approximate tier -- the stale denominator would
+                # misstate the ratio.
+                for g in usable:
+                    if f["period_end"] < g["period_end"] <= \
+                            period_of_report and abs(
+                                float(g["val"]) / float(f["val"])
+                                - 1) > 0.05:
+                        return {**base, "reason":
+                                "approx_denominator_blocked_"
+                                "intervening_shares_change"}
             return {"status": "known",
+                    "denominatorTier": tier,
+                    "ageDays": (period - _d(f["period_end"])).days,
                     "sharesOutstanding": float(f["val"]),
                     "concept": concept, "taxonomy": taxonomy,
                     "periodEnd": f["period_end"],
@@ -327,7 +348,7 @@ def select_denominator(facts, period_of_report, cutoff_epoch,
     nearest = min(usable,
                   key=lambda f: abs((period - _d(f["period_end"])).days))
     return {**base,
-            "reason": "no_shares_outstanding_within_7d_before_period",
+            "reason": "no_shares_outstanding_within_30d_before_period",
             "nearestFact": {
                 "taxonomy": nearest.get("taxonomy"),
                 "concept": nearest.get("concept"),
@@ -408,8 +429,10 @@ def fetch_shares_outstanding(conn, clock, universe, period_of_report,
                      "period_end": f.get("end"), "val": f.get("val"),
                      "filed_at": _epoch(f.get("filed")) or 0}
                     for f in facts]
-            if select_denominator(rows, period_of_report,
-                                  cutoff_epoch)["status"] == "known":
+            _sel = select_denominator(rows, period_of_report,
+                                      cutoff_epoch)
+            if _sel["status"] == "known" and _sel.get(
+                    "denominatorTier", "").startswith("strict"):
                 break       # dei not needed for this issuer
         return cik, got, stats
 
@@ -565,6 +588,60 @@ def changes_block(current, prior, panel):
     }
 
 
+def quality_finding_v2(changes, total_reported=None,
+                       institutional_pct=None,
+                       denominator=None):
+    """P3: reason-coded material-conflict finding (v2).
+
+    Legacy flag (both sides >=35% of changers) fired on 498/514
+    large caps -- two-sided flow is normal, not a conflict. v2
+    flags only material disagreement: count balance AND share-
+    flow balance both high, minority flow material vs reported
+    total, or reported shares materially over 100% of the strict
+    denominator. States: material_conflict / comparable /
+    not_comparable / unavailable. Starting thresholds per Sol
+    P3; precision/recall audit still owed (labelled)."""
+    reasons = []
+    if changes is None:
+        return {"state": "unavailable", "materialConflict": False,
+                "reasons": ["no_prior_period_changes"],
+                "version": "ownership_quality_finding_v2"}
+    ev = changes.get("conflictEvidence") or {}
+    up_flow = changes["newShares"] + changes["addDeltaShares"]
+    down_flow = changes["exitShares"] - changes["trimDeltaShares"]
+    min_flow = min(up_flow, down_flow)
+    min_flow_pct = (min_flow / total_reported
+                    if total_reported else None)
+    # Calibrated on the 2026Q3 universe distribution: loose
+    # thresholds flagged 267/514 (direction disagreement alone
+    # is normal two-sided flow). Material = near-even counts,
+    # balanced share flow, minority flow >=10% of reported,
+    # AND count/share directions disagree (~2% of universe).
+    balanced = bool(
+        ev.get("activeChangers", 0) >= CONFLICT_MIN_ACTIVE
+        and (ev.get("minSideShare") or 0) >= CONFLICT_MIN_SIDE_SHARE
+        and (ev.get("shareFlowBalance") or 0) >= 0.70
+        and (ev.get("countBalance") or 0) >= 0.90
+        and min_flow_pct is not None and min_flow_pct >= 0.10)
+    if balanced and ev.get("directionDisagreement"):
+        reasons.append("count_vs_shareflow_direction_disagreement")
+    if institutional_pct is not None and institutional_pct > 1.02 \
+            and denominator and denominator.get("sharesOutstanding"):
+        excess = (institutional_pct - 1.0) * \
+            denominator["sharesOutstanding"]
+        if excess >= 100_000:
+            reasons.append("reported_shares_over_102pct_of_"
+                           "strict_denominator")
+    return {"state": "material_conflict" if reasons else "comparable",
+            "materialConflict": bool(reasons), "reasons": reasons,
+            "minSideFlowPctReported": min_flow_pct,
+            "legacyConflictFlag": changes.get("conflictFlag"),
+            "version": "ownership_quality_finding_v2",
+            "auditStatus": "starting thresholds; blinded "
+                           "precision/recall audit not yet run"}
+
+
+
 def mandate_rollup(shares_by_manager, mandate_by_manager,
                    breadth_by_manager):
     """Mandate-context composition of reported shares.
@@ -623,6 +700,143 @@ def mandate_rollup(shares_by_manager, mandate_by_manager,
             "reconciles": abs(bucket_total - total) <=
             max(1e-6, total * 1e-9)},
     }
+
+
+def trend_4q_block(holdings_by_period, periods):
+    """P6: 4-quarter breadth trend (display diagnostic only).
+
+    holdings_by_period: {period: {manager: shares}} for this
+    security; periods ascending. Direction score in [-3,3] from
+    holder-count steps; raw counts always shown; no
+    interpolation -- a missing quarter is unknown, not zero."""
+    counts = []
+    for per in periods:
+        holders = holdings_by_period.get(per)
+        counts.append(len([1 for v in (holders or {}).values()
+                           if v and v > 0]) if holders is not None
+                      else None)
+    if len(periods) < 4 or any(c is None for c in counts[-4:]):
+        return {"status": "unknown",
+                "reason": "fewer_than_4_quarters_available",
+                "periods": periods, "holderCounts": counts,
+                "diagnosticOnly": True}
+    counts4 = counts[-4:]
+    steps = [1 if b > a else -1 if b < a else 0
+             for a, b in zip(counts4, counts4[1:])]
+    return {"status": "known", "periods": periods[-4:],
+            "holderCounts": counts4, "steps": steps,
+            "directionScore": sum(steps),
+            "netChange": counts4[-1] - counts4[0],
+            "netChangePct": ((counts4[-1] / counts4[0] - 1)
+                             if counts4[0] else None),
+            "basis": "13F holder count per quarter-end, reported "
+                     "holdings; diagnostic only, does not "
+                     "replace enforced 2Q I v1",
+            "diagnosticOnly": True}
+
+
+def retention_inventory(conn, root=None):
+    """P5: storage inventory + recoverability (no deletion)."""
+    from .storage.db import ROOT
+    root = Path(root) if root else ROOT
+    data = root / "data"
+
+    def size(path):
+        if not path.exists():
+            return 0
+        if path.is_file():
+            return path.stat().st_size
+        return sum(f.stat().st_size for f in path.rglob("*")
+                   if f.is_file())
+
+    periods = [r[0] for r in conn.execute(
+        "SELECT DISTINCT period_of_report FROM edgar_filings "
+        "WHERE form LIKE '13F%' AND parse_status='parsed' "
+        "AND period_of_report IS NOT NULL ORDER BY 1")]
+    agg_periods = [r[0] for r in conn.execute(
+        "SELECT DISTINCT period_of_report FROM "
+        "holdings_13f_cusip_agg ORDER BY 1")]
+    items = {name: size(data / name) for name in
+             ("screener.db", "edgar_raw", "backups", "downloads",
+              "releases", "bars", "edgar", "xbrl_shares", "def14a")}
+    return {
+        "status": "ok", "dataBytes": size(data), "items": items,
+        "periods13f": periods, "aggregatePeriods": agg_periods,
+        "policy": "keep 8 quarters source-recoverable: bulk ZIPs "
+                  "(~100MB/q) + manager dimension + aggregates "
+                  "permanent; parsed raw rows are the trim "
+                  "candidate only beyond 8 hot quarters and "
+                  "only with archived ZIP hash + aggregate "
+                  "present; downloads/ copies are redundant "
+                  "once archived content-addressed",
+        "trimCandidates": {
+            "downloadsRedundantAfterArchive": items["downloads"],
+            "backupsReview": items["backups"]},
+    }
+
+
+def retention_trim(conn, clock, keep_quarters=8, dry_run=True,
+                   root=None):
+    """P5 trim: only beyond keep_quarters, only recoverable.
+
+    A period's parsed holdings rows may be deleted only when an
+    aggregate slice exists for it (recompute source = archived
+    bulk ZIP). Default dry-run. Downloads/ copies of archived
+    ZIPs are removed when not dry-run."""
+    from .storage.db import ROOT
+    root = Path(root) if root else ROOT
+    periods = [r[0] for r in conn.execute(
+        "SELECT DISTINCT period_of_report FROM edgar_filings "
+        "WHERE form LIKE '13F%' AND parse_status='parsed' "
+        "AND period_of_report IS NOT NULL ORDER BY 1")]
+    agg = {r[0] for r in conn.execute(
+        "SELECT DISTINCT period_of_report FROM "
+        "holdings_13f_cusip_agg")}
+    excess = periods[:-keep_quarters] if len(periods) > \
+        keep_quarters else []
+    deletable = [p for p in excess if p in agg]
+    blocked = [p for p in excess if p not in agg]
+    downloads = root / "data" / "downloads"
+    dl_files = [f for f in downloads.glob("*.zip")] \
+        if downloads.exists() else []
+    dl_bytes = sum(f.stat().st_size for f in dl_files)
+    result = {"status": "ok", "dryRun": dry_run,
+              "keepQuarters": keep_quarters, "periods": periods,
+              "excessPeriods": excess, "deletablePeriods": deletable,
+              "blockedNoAggregate": blocked,
+              "downloadsBytes": dl_bytes,
+              "bytesReclaimed": 0}
+    if dry_run:
+        return result
+    reclaimed = 0
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for per in deletable:
+            cur = conn.execute(
+                "DELETE FROM holdings_13f WHERE period_of_report=?",
+                (per,))
+            result.setdefault("rowsDeleted", {})[per] = cur.rowcount
+        conn.execute(
+            "INSERT INTO retention_log(action,detail_json,"
+            "bytes_reclaimed,created_at) VALUES (?,?,?,?)",
+            ("trim_parsed_raw_beyond_hot_window",
+             json.dumps(result, default=str), 0, clock()))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    for f in dl_files:
+        # Only remove download copies whose content is archived.
+        sha = hashlib.sha256(f.read_bytes()).hexdigest()
+        archived = root / "data" / "edgar_raw" / sha[:2] / sha
+        if archived.exists():
+            reclaimed += f.stat().st_size
+            f.unlink()
+    result["bytesReclaimed"] = reclaimed
+    result["note"] = ("parsed-row deletion frees DB pages for "
+                      "reuse; file shrink needs VACUUM (offline, "
+                      "operator-run)")
+    return result
 
 
 # ------------------------------------------------------------- materialize
@@ -724,14 +938,30 @@ def materialize_ownership(conn, clock, universe=None, period=None,
     # panel index): breadth books (current) + universe holdings.
     # The cusip-index universe query + separate breadth scan
     # measured >5min in this sandbox (random IO, throttled CPU).
-    holdings = {period: defaultdict(lambda: defaultdict(float)),
-                prior_period: defaultdict(lambda: defaultdict(float))}
+    all_periods = [r[0] for r in conn.execute(
+        "SELECT DISTINCT period_of_report FROM edgar_filings "
+        "WHERE form LIKE '13F%' AND parse_status='parsed' "
+        "AND period_of_report IS NOT NULL AND period_of_report<=? "
+        "ORDER BY period_of_report", (period,))]
+    trend_periods = all_periods[-4:]
+    eff_by_period = {}
+    for per in trend_periods:
+        if per == period:
+            eff_by_period[per] = eff_cur
+        elif per == prior_period:
+            eff_by_period[per] = eff_pri
+        else:
+            eff_by_period[per] = archive.effective_accessions(
+                per, cutoff_epoch)[0]
+    holdings = {per: defaultdict(lambda: defaultdict(float))
+                for per in trend_periods}
     breadth = {}
     old_cache = conn.execute("PRAGMA cache_size").fetchone()[0]
     conn.execute("PRAGMA cache_size=-262144")
     try:
-        for per, accs in ((period, acc_cur),
-                          (prior_period, acc_pri)):
+        for per in trend_periods:
+            accs = {a for accs_ in eff_by_period[per].values()
+                    for a in accs_}
             if per is None:
                 continue
             books = {} if per == period else None
@@ -796,7 +1026,11 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                          "reason": "no_cusip_figi_mapping",
                          "concentration": None, "changes": None,
                          "denominator": None, "institutionalPct": None,
-                         "mandate": None})
+                         "institutionalPctApprox": None,
+                         "qualityFinding": quality_finding_v2(None),
+                         "mandate": None, "trend4q": None,
+                         "fundLens": None, "insider": None,
+                         "def14a": None})
             continue
 
         def union(per):
@@ -827,8 +1061,11 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                 breadth.get(holder["managerCik"], 0) > BROAD_BOOK_CUSIPS)
         total = conc["totalReportedShares"]
         inst_pct = None
+        inst_pct_approx = None
         flags = []
-        if denom["status"] == "known" and total:
+        tier = denom.get("denominatorTier", "unknown")
+        if denom["status"] == "known" and total and \
+                tier.startswith("strict"):
             inst_pct = total / denom["sharesOutstanding"]
             if inst_pct > 1:
                 flags.append("reported_shares_over_100pct_"
@@ -836,6 +1073,13 @@ def materialize_ownership(conn, clock, universe=None, period=None,
             if denom["approximate"]:
                 flags.append("denominator_preceding_within_7d_"
                              "approximate")
+        elif denom["status"] == "known" and total:
+            # P2: labelled approximate tier, separate field; the
+            # strict institutionalPct stays unknown.
+            inst_pct_approx = total / denom["sharesOutstanding"]
+            flags.append("denominator_approx_preceding_8_30d")
+            summary_counts["denominatorApprox8_30d"] += 1
+            summary_counts["denominatorUnknown"] += 1
         else:
             summary_counts["denominatorUnknown"] += 1
         if multi_cur or multi_pri:
@@ -843,9 +1087,21 @@ def materialize_ownership(conn, clock, universe=None, period=None,
         changes = changes_block(cur_shares, pri_shares, panel) \
             if prior_period else None
         if changes and changes["conflictFlag"]:
+            summary_counts["conflictLegacy"] += 1
+        quality = quality_finding_v2(changes, total, inst_pct,
+                                     denom)
+        if quality["materialConflict"]:
             summary_counts["conflict"] += 1
         mandate = mandate_rollup(cur_shares, mandate_by_manager,
                                  breadth)
+        from .insider import def14a_block, insider_block
+        from .nport import fund_lens_block
+        trend = trend_4q_block(
+            {per: union(per)[0] for per in trend_periods},
+            trend_periods)
+        fund_lens = fund_lens_block(conn, cusips)
+        insider = insider_block(conn, u.get("issuerCik"), period)
+        def14a = def14a_block(conn, u.get("issuerCik"), period)
         if not mandate["doubleCountGuard"]["reconciles"]:
             raise AssertionError(
                 f"double-count guard failed for {u['symbol']}")
@@ -854,16 +1110,30 @@ def materialize_ownership(conn, clock, universe=None, period=None,
             summary_counts["institutionalPctKnown"] += 1
         if inst_pct is not None and inst_pct > 1:
             summary_counts["over100Pct"] += 1
+        if trend["status"] == "known":
+            summary_counts["trend4qKnown"] += 1
+        if fund_lens["status"] == "known":
+            summary_counts["fundLensKnown"] += 1
+        if insider["status"] == "known":
+            summary_counts["insiderKnown"] += 1
+            if insider.get("clusterSignal"):
+                summary_counts["insiderCluster"] += 1
+        if def14a["status"] == "parsed":
+            summary_counts["def14aParsed"] += 1
         rows.append({
             **base, "status": "known" if cur_shares else "unknown",
             "reason": None if cur_shares else "no_reported_holders",
             "flags": flags, "concentration": conc,
             "changes": changes, "denominator": denom,
             "institutionalPct": inst_pct,
+            "institutionalPctApprox": inst_pct_approx,
+            "qualityFinding": quality,
             "institutionalPctBasis": "reported 13F common-long "
             "shares / XBRL shares outstanding; >100% flagged, "
             "never clamped" if inst_pct is not None else None,
-            "mandate": mandate})
+            "mandate": mandate, "trend4q": trend,
+            "fundLens": fund_lens, "insider": insider,
+            "def14a": def14a})
 
     mandate_manager_counts = Counter(
         m["mandateContext"] for m in mandate_by_manager.values())
@@ -880,6 +1150,7 @@ def materialize_ownership(conn, clock, universe=None, period=None,
         "mandateManagerCounts": dict(mandate_manager_counts),
         "nportEvidenceManagers": len(evidence_by_manager),
         "managerDimensionNames": len(names),
+        "trendPeriods": trend_periods,
         "diagnosticOnly": True, "gatesCanSlimI": False,
         "note": "separate evidence blocks, no composite score; "
                 "mandate unknown without N-PORT evidence; broad "
