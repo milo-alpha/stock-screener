@@ -40,7 +40,7 @@ API_VERSION = "muse.api.v1"
 FLAG_ENV = "SCREENER_API_V1"
 FLAGS = ("off", "shadow", "on")
 DETAIL_INCLUDES = ("13f", "form4", "fundamentals", "holders",
-                   "institutional")
+                   "institutional", "ownership")
 
 
 def flag_from_env(env=None):
@@ -256,6 +256,8 @@ class ApiV1:
                             "sec_fundamentals", "unavailable",
                             source="SEC EDGAR XBRL companyfacts",
                             reason="no_issuer_cik", security_id=sid)
+                elif name == "ownership":
+                    sections[name] = self._ownership_section(security)
                 elif name == "holders":
                     sections[name] = self._holders_section(security)
             except Exception as exc:  # section isolation, honest state
@@ -300,6 +302,31 @@ class ApiV1:
             source="SEC EDGAR Form 13F" if name in ("13f", "institutional")
             else "SEC EDGAR Form 4",
             coverage=feat["coverage"], security_id=sid)
+
+    def _ownership_section(self, security):
+        # Pinned ownership diagnostic (Phase 0-2 + mandate proxy);
+        # display-only, never gates CAN SLIM I, never scans
+        # holdings_13f on read.
+        from .ownership import read_ownership
+        ticker = security.get("ticker")
+        out = read_ownership(self.conn, ticker) if ticker else {
+            "status": "unavailable", "reason": "no_ticker"}
+        if out.get("status") != "ok":
+            return make_envelope(
+                "ownership_profile", "unavailable",
+                source="SEC EDGAR Form 13F + XBRL shares "
+                       "outstanding (materialized diagnostic)",
+                reason=out.get("reason"),
+                security_id=security["security_id"])
+        result = out.pop("result")
+        return make_envelope(
+            "ownership_profile", "fresh",
+            data={"run": out, "result": result},
+            source="SEC EDGAR Form 13F + XBRL shares outstanding "
+                   "(materialized diagnostic; mandate labels from "
+                   "N-PORT evidence only)",
+            observed_at=result.get("periodOfReport"),
+            security_id=security["security_id"])
 
     def _holders_section(self, security):
         ticker = security.get("ticker")

@@ -11,6 +11,60 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (11, """
+-- Ownership profile Phase 0-2 + mandate proxy (2026-12-22):
+-- display-only diagnostic blocks, never a CAN SLIM gate.
+-- manager_dimension: CIK -> name per period from bulk ZIP
+-- COVERPAGE.tsv (DB previously stored CIK only).
+-- own_nport_mandate_evidence: mandate metadata ONLY -- N-PORT
+-- holdings are never summed here (double-count guard; 13F and
+-- N-PORT lenses overlap and are non-additive).
+-- ownership_runs/results: immutable pinned materialization;
+-- reads never scan holdings_13f.
+CREATE TABLE IF NOT EXISTS manager_dimension (
+    manager_cik INTEGER NOT NULL,
+    period_of_report TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    zip_sha256 TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (manager_cik, period_of_report)
+);
+CREATE TABLE IF NOT EXISTS own_nport_mandate_evidence (
+    manager_cik INTEGER NOT NULL,
+    nport_period_end TEXT NOT NULL,
+    mandate_source TEXT NOT NULL DEFAULT 'nport',
+    nport_filed_date TEXT NOT NULL,
+    passive_aum_share REAL,
+    coverage_ratio REAL,
+    covered_aum REAL,
+    total_13f_sh_value REAL,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (manager_cik, nport_period_end, mandate_source)
+);
+CREATE TABLE IF NOT EXISTS ownership_runs (
+    run_id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    period_of_report TEXT NOT NULL,
+    prior_period_of_report TEXT NOT NULL DEFAULT '',
+    cutoff_at REAL NOT NULL,
+    universe_count INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    computed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ownership_results (
+    run_id TEXT NOT NULL REFERENCES ownership_runs(run_id),
+    security_id TEXT NOT NULL,
+    symbol TEXT,
+    status TEXT NOT NULL CHECK (status IN ('known','unknown')),
+    payload_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, security_id)
+);
+CREATE INDEX IF NOT EXISTS ownership_runs_latest
+    ON ownership_runs(version, period_of_report DESC, cutoff_at DESC);
+"""),
     (10, """
 -- I shadow materialization (Sol A+C, 2026-12-22): i-shadow reads
 -- only these pinned runs, folded offline from

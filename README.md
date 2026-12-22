@@ -481,3 +481,23 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
   scan builds one DataFrame per symbol.
 - Deferred honestly: HK/crypto/commodity, MTF, Form 4 live ingest,
   6-quarter 13F backfill (operator decision), panel hosting.
+
+## Ownership profile Phase 0-2 + mandate proxy (2026-12-22)
+- `screener/ownership.py` (migration 11): display-only diagnostic
+  blocks beside enforced I v1 (byte-for-byte unchanged, never a
+  gate): concentration (top1/5/10 of reported shares, HHI,
+  effective holders, top-10 names via manager dimension extracted
+  from bulk-ZIP COVERPAGE), QoQ cohort flow (new/add/trim/exit,
+  5% deadband, conflict flag), XBRL shares-outstanding denominator
+  (exact period-end, else <=7d preceding labelled; multi-class
+  unknown; >100% flagged never clamped), mandate proxy
+  (known_passive/active/mixed/unknown from N-PORT evidence only:
+  coverage >=0.80, <=180d stale, 0.90/0.10 passive-AUM thresholds;
+  no evidence = unknown, never guessed; broad book >1,500 CUSIPs
+  is a badge, never passive; double-count guard reconciles).
+- CLI: `ownership-dimension`, `ownership-xbrl-fetch`,
+  `ownership-materialize`, `ownership-read [SYM]`,
+  `ownership-export`, `ownership-nport-ingest <json>`.
+  API detail `include=ownership` serves the pinned run only.
+- Spec/limits: `docs/ownership-profile.md`. No N-PORT evidence
+  ingested yet, so mandate composition is honestly unknown.

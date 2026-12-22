@@ -65,6 +65,32 @@ def main():
     imat.add_argument("--cutoff", type=float, default=None,
                       help="aggregate cutoff_at epoch")
     imat.add_argument("--deadline-seconds", type=float, default=30.0)
+    od = sub.add_parser("ownership-dimension",
+                        help="extract manager CIK->name dimension "
+                             "from archived 13F bulk ZIP COVERPAGE")
+    od.add_argument("zips", nargs="*",
+                    help="bulk ZIPs (default: archived edgar_raw ZIPs)")
+    ox = sub.add_parser("ownership-xbrl-fetch",
+                        help="fetch XBRL shares-outstanding facts "
+                             "for the current-release universe")
+    ox.add_argument("--offline", action="store_true")
+    om = sub.add_parser("ownership-materialize",
+                        help="offline: materialize ownership Phase "
+                             "0-2 + mandate proxy diagnostic run")
+    om.add_argument("--period", default=None)
+    om.add_argument("--prior-period", default=None)
+    om.add_argument("--cutoff", type=float, default=None)
+    orr = sub.add_parser("ownership-read",
+                         help="read pinned ownership diagnostic "
+                              "(never scans holdings_13f)")
+    orr.add_argument("symbol", nargs="?", default=None)
+    oe = sub.add_parser("ownership-export",
+                        help="export panel-ready ownership JSON")
+    oe.add_argument("--out", default="outputs/ownership-profile.json")
+    onp = sub.add_parser("ownership-nport-ingest",
+                         help="ingest N-PORT mandate evidence JSON "
+                              "(metadata only, never holdings)")
+    onp.add_argument("file")
     pp = sub.add_parser("pit-parity",
                         help="PIT parity: archive effective-accession "
                              "resolution vs independent reference")
@@ -271,6 +297,50 @@ def main():
             else:
                 print(json.dumps(store.rollback(args.release_id),
                                  ensure_ascii=False))
+        return
+    if args.cmd in ("ownership-dimension", "ownership-xbrl-fetch",
+                    "ownership-materialize", "ownership-read",
+                    "ownership-export", "ownership-nport-ingest"):
+        from .storage import connect
+        from .storage.clock import system_clock
+        from . import ownership as OWN
+        conn = connect()
+        if args.cmd == "ownership-dimension":
+            out = OWN.extract_manager_dimension(
+                conn, system_clock, zip_paths=args.zips or None)
+        elif args.cmd == "ownership-xbrl-fetch":
+            universe, _release = OWN._default_universe(
+                conn, system_clock)
+            sl = OWN._agg_slice(conn, None, None, None)
+            out = OWN.fetch_shares_outstanding(
+                conn, system_clock, universe,
+                sl["period_of_report"], float(sl["cutoff_at"]),
+                offline=args.offline)
+        elif args.cmd == "ownership-materialize":
+            out = OWN.materialize_ownership(
+                conn, system_clock, period=args.period,
+                prior_period=args.prior_period, cutoff=args.cutoff)
+        elif args.cmd == "ownership-read":
+            out = OWN.read_ownership(conn, args.symbol)
+        elif args.cmd == "ownership-nport-ingest":
+            raw = json.loads(Path(args.file).read_text())
+            records = raw if isinstance(raw, list) else raw["records"]
+            out = OWN.ingest_nport_evidence(
+                conn, system_clock, records)
+        else:
+            out = OWN.export_payload(conn)
+            if out.get("status") == "ok":
+                dest = Path(args.out)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(json.dumps(
+                    out, ensure_ascii=False, indent=1))
+                out = {"status": "ok", "runId": out["runId"],
+                       "tickers": len(out["tickers"]),
+                       "out": str(dest),
+                       "counts": out.get("counts")}
+        print(json.dumps(out, ensure_ascii=False))
+        if out.get("status") != "ok":
+            raise SystemExit(2)
         return
     if args.cmd in ("sec13f-backfill-plan", "sec13f-reconcile",
                     "holdings-denominators", "holdings-drills",
