@@ -179,7 +179,7 @@ class TestH4(Base):
 
     def test_scheduler_spreads_cycle_and_skips_fresh(self):
         out = self.svc.schedule(["AAPL", "MSFT", "NVDA", "AAPL"],
-                                cycle_days=7)
+                                cycle_days=7, allow_routine=True)
         self.assertEqual((out["symbols"], out["enqueued"]), (3, 3))
         run_ats = [r[0] for r in self.conn.execute(
             "SELECT next_attempt_at FROM jobs ORDER BY id")]
@@ -187,11 +187,11 @@ class TestH4(Base):
         self.assertAlmostEqual(run_ats[-1] - run_ats[0],
                                7 * 86400 * 2 / 3)
         # re-schedule: single-flight, nothing duplicated
-        out = self.svc.schedule(["AAPL", "MSFT"], cycle_days=7)
+        out = self.svc.schedule(["AAPL", "MSFT"], cycle_days=7, allow_routine=True)
         self.assertEqual(out["alreadyActive"], 2)
         # fresh cache is skipped by the scheduler
         self.svc.cache.put_ok("yahoo", "holders", "TSLA", PAYLOAD)
-        out = self.svc.schedule(["TSLA"], cycle_days=7)
+        out = self.svc.schedule(["TSLA"], cycle_days=7, allow_routine=True)
         self.assertEqual(out["skipped"], 1)
         rows = self.conn.execute(
             "SELECT COUNT(*) FROM holders_schedule_runs").fetchone()[0]
@@ -205,11 +205,11 @@ class TestH4(Base):
             "INSERT INTO security_identifiers VALUES "
             "(?,'ticker',?,0,NULL)",
             [("SEC000001", "AAPL"), ("SEC000002", "MSFT")])
-        out = self.svc.schedule_universe(cycle_days=7)
+        out = self.svc.schedule_universe(cycle_days=7, allow_routine=True)
         self.assertEqual(out["enqueued"], 2)
         os.environ["SCREENER_YAHOO_DISABLED"] = "1"
         try:
-            out = self.svc.schedule(["NVDA"])
+            out = self.svc.schedule(["NVDA"], allow_routine=True)
             self.assertEqual(out["status"], "disabled")
             self.assertEqual(self.svc.read("NVDA")["status"],
                              "unavailable")
@@ -233,7 +233,7 @@ class TestH4(Base):
         self.assertEqual(
             out["displayFallback"]["holders"]["institutionsCount"], 7809)
         # Yahoo fallback itself is retained, not deleted
-        self.assertEqual(self.svc.schedule(["AAPL"], cycle_days=0)
+        self.assertEqual(self.svc.schedule(["AAPL"], cycle_days=0, allow_routine=True)
                          ["enqueued"], 1)
         self.assertEqual(self.svc.run_once()["status"], "ok")
         self.assertEqual(self.svc.read("AAPL")["status"], "fresh")

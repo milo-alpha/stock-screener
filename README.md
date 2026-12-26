@@ -521,3 +521,30 @@ into Python, 4 EDGAR archive, 5 fundamentals, 6 pinned features, 7 cutover.
 - CLI: `ownership-nport-bulk`, `ownership-form4-bulk`,
   `ownership-def14a-pilot`, `ownership-retention [--trim]`.
   Run `own-0ffecea058c85249`; conflict v2 material 20/514.
+
+## Ownership next (2026-12-26)
+
+Spec/results: `docs/ownership-next.md`. Diagnostic-only; I v1
+byte-unchanged, ledger 92/423/3.
+
+- `ownership-distribution`: SEC 13F primary distribution from
+  pinned profile (518 disposition: 514 known + 4 unknown;
+  strict n=246 with 20 >100% excluded from main stats, never
+  clamped; approx 8-30d n=16 separate, 2 >100% excluded).
+  Yahoo demoted to diagnostics only (exact sample 37/518,
+  report 2026-09-30, retrieved 2026-12-21, 9 above 100%
+  unclipped; never canonical/median/I). Zero routine Yahoo
+  jobs: `holders-schedule` enqueues nothing without explicit
+  `--allow-routine-yahoo`; 518 previously pending routine jobs
+  retired via `holders-cancel-routine`, worker not run.
+- `ownership-adviser-mapping [--download]`: N-CEN/ADV exact
+  FILE_NUM→SEC#→single-CIK chain, no name guessing; 7,440
+  series → 333 managers mapped; source-facts allowlist only,
+  mandate evidence generated 0 (prospectus lane separate).
+- `ownership-conflict-pack`: blinded two-axis adjudication
+  pack (120) + internal rule labels (not human); human labels
+  returned 0.
+- `i-v2-shadow`: `i.broadening_persistence.v2` shadow ledger
+  (latest slice pass 40 / fail 473 / unknown 5) + v1 migration
+  matrix; never gates, Yahoo/N-CEN not inputs.
+- Hosting: design only, no deploy/account/schedule.

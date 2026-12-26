@@ -11,6 +11,66 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (14, """
+-- Ownership next (2026-12-26): N-CEN/ADV adviser edges (as-filed
+-- source facts only, no mandate labels), conflict-audit internal
+-- two-axis labels (never human labels), I v2 shadow ledger
+-- (shadow only, never gates; I v1 untouched).
+CREATE TABLE IF NOT EXISTS adviser_series_edges (
+    series_id TEXT NOT NULL,
+    adviser_type TEXT NOT NULL,
+    adviser_name TEXT,
+    adviser_file_num TEXT,
+    adviser_crd TEXT,
+    adviser_lei TEXT,
+    manager_cik INTEGER,
+    mapping_status TEXT NOT NULL,
+    ncen_accession TEXT,
+    ncen_period_end TEXT,
+    ncen_filed_date TEXT,
+    ncen_is_index TEXT,
+    registrant_cik INTEGER,
+    adv_sec_num TEXT,
+    adv_latest_filing_date TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    period_of_report TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (series_id, adviser_type, adviser_file_num,
+                 period_of_report)
+);
+CREATE TABLE IF NOT EXISTS conflict_audit_internal_labels (
+    run_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    materiality_axis TEXT NOT NULL,
+    cause_axis TEXT NOT NULL,
+    rubric_version TEXT NOT NULL,
+    label_kind TEXT NOT NULL DEFAULT 'internal_rule_not_human',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (run_id, symbol, rubric_version)
+);
+CREATE TABLE IF NOT EXISTS i_v2_shadow_runs (
+    run_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    period_of_report TEXT NOT NULL,
+    prior_period_of_report TEXT NOT NULL DEFAULT '',
+    cutoff_at REAL NOT NULL,
+    universe_count INTEGER NOT NULL,
+    summary_json TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    computed_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS i_v2_shadow_results (
+    run_id TEXT NOT NULL REFERENCES i_v2_shadow_runs(run_id),
+    security_id TEXT NOT NULL,
+    symbol TEXT,
+    v1_outcome TEXT NOT NULL,
+    v2_outcome TEXT NOT NULL,
+    reason TEXT,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY (run_id, security_id)
+);
+"""),
     (13, """
 -- Ownership R1-R8 (2026-12-23): series->manager crosswalk +
 -- series net assets, conflict audit sample, 13D/G pilot.

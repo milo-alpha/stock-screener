@@ -55,3 +55,29 @@ gates.
 Enforcing v2, changing v1 thresholds, using diagnostics as
 tie-breakers, scheduling candidate runs, or downloading backfill
 solely to manufacture evaluation pairs. Each needs Karlos's word.
+
+## Shadow candidate run (2026-12-26, Karlos go-ahead)
+
+Candidate frozen before outcomes inspected:
+`i.broadening_persistence.v2` = v1-formula broadening
+(H1 >= 20, gain >= max(5, ceil(5% of H0)); v1 thresholds
+unchanged, no outcome tuning) in BOTH adjacent quarter pairs.
+Inputs: `ownership_holdings_agg` only; Yahoo and N-CEN/ADV are
+not inputs; no mandate labels (the active-broadening example
+remains blocked — mandate evidence coverage 0, prospectus lane
+separate). Shadow only: never gates, scheduled candidates 0,
+promotion gate not met, I v1 byte-unchanged.
+
+Measured shadow slices (518 each): 2025-12-31→2026-03-31→
+2026-06-30 pass 60 / fail 447 / unknown 11;
+2026-03-31→2026-06-30→2026-09-30 pass 40 / fail 473 /
+unknown 5. Migration vs v1 (92/423/3): pass→pass 39,
+pass→fail 52, pass→unknown 1, fail→fail 421, fail→unknown 2,
+unknown→pass 1, unknown→unknown 2; every flip cause-named in
+the run summary (`i-v2-shadow`, `i_v2_shadow_runs`).
+
+Limits, honestly: universe-CUSIP-scoped panel (not the v1
+market-wide comparable panel) and a single aggregate cutoff
+(2026-11-30) for all periods — these are shadow diagnostic
+slices, NOT the PIT evaluation pairs this protocol requires
+for promotion. No threshold was tuned on these outcomes.

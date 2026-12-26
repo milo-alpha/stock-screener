@@ -360,9 +360,9 @@ def run_drills(conn, clock, raw_dir=None):
         for _ in range(100):
             assert svc.read("AAPL")["status"] == "unavailable"
         assert svc.jobs.active_count() == 0, "read admitted a job"
-        svc.schedule(["AAPL"], cycle_days=0)
+        svc.schedule(["AAPL"], cycle_days=0, allow_routine=True)
         assert svc.run_once()["status"] == "rate_limited"
-        svc.schedule(["MSFT"], cycle_days=0)
+        svc.schedule(["MSFT"], cycle_days=0, allow_routine=True)
         assert svc.run_once()["status"] == "gate_blocked"
         assert calls == ["AAPL"], calls  # zero calls in cooldown
         scratch.close()

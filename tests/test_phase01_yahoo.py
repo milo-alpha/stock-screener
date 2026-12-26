@@ -186,7 +186,7 @@ class TestService(Base):
             env = self.svc.read("AAPL")
             self.assertEqual(env["status"], "unavailable")
         self.assertEqual(self.svc.jobs.active_count(), 0)
-        self.svc.schedule(["AAPL"], cycle_days=0)
+        self.svc.schedule(["AAPL"], cycle_days=0, allow_routine=True)
         self.assertEqual(self.svc.read("AAPL")["status"], "pending")
         self.assertEqual(self.svc.jobs.active_count(job_key("AAPL")), 1)
         self.assertEqual(self.transport.calls, [])  # read never fetches
@@ -198,7 +198,7 @@ class TestService(Base):
         self.assertEqual(env["reportDate"], "2026-09-30")
 
     def test_stale_serves_last_good_reads_admit_nothing(self):
-        self.svc.schedule(["AAPL"], cycle_days=0, force=True)
+        self.svc.schedule(["AAPL"], cycle_days=0, force=True, allow_routine=True)
         self.svc.run_once()
         self.clock.advance(8 * 86400)  # past soft TTL
         for _ in range(10):
@@ -206,20 +206,20 @@ class TestService(Base):
             self.assertEqual(env["status"], "stale")
             self.assertEqual(env["data"]["institutionsCount"], 7809)
         self.assertEqual(self.svc.jobs.active_count(), 0)
-        self.svc.schedule(["AAPL"], cycle_days=0)
+        self.svc.schedule(["AAPL"], cycle_days=0, allow_routine=True)
         self.assertEqual(self.svc.jobs.active_count(job_key("AAPL")), 1)
 
     def test_429_no_calls_during_cooldown_last_good_kept(self):
-        self.svc.schedule(["AAPL"], cycle_days=0, force=True)
+        self.svc.schedule(["AAPL"], cycle_days=0, force=True, allow_routine=True)
         self.svc.run_once()  # seed last-good
         self.clock.advance(8 * 86400)
         self.transport.outcomes = [RateLimited(retry_after=60)]
-        self.svc.schedule(["AAPL"], cycle_days=0, force=True)
+        self.svc.schedule(["AAPL"], cycle_days=0, force=True, allow_routine=True)
         res = self.svc.run_once()
         self.assertEqual(res["status"], "rate_limited")
         calls = len(self.transport.calls)
         # during cooldown: worker must not call transport again
-        self.svc.schedule(["MSFT"], cycle_days=0, force=True)
+        self.svc.schedule(["MSFT"], cycle_days=0, force=True, allow_routine=True)
         res = self.svc.run_once()
         self.assertEqual(res["status"], "gate_blocked")
         self.assertEqual(len(self.transport.calls), calls)
@@ -237,11 +237,11 @@ class TestService(Base):
         self.assertEqual(res["status"], "ok")
 
     def test_error_preserves_last_good_and_backs_off(self):
-        self.svc.schedule(["AAPL"], cycle_days=0, force=True)
+        self.svc.schedule(["AAPL"], cycle_days=0, force=True, allow_routine=True)
         self.svc.run_once()
         self.clock.advance(8 * 86400)
         self.transport.outcomes = [RuntimeError("timeout")]
-        self.svc.schedule(["AAPL"], cycle_days=0, force=True)
+        self.svc.schedule(["AAPL"], cycle_days=0, force=True, allow_routine=True)
         res = self.svc.run_once()
         self.assertEqual(res["status"], "error")
         env = self.svc.read("AAPL")
@@ -250,11 +250,11 @@ class TestService(Base):
 
     def test_confirmed_empty_vs_unsupported(self):
         self.transport.outcomes = [ConfirmedEmpty(), Unsupported()]
-        self.svc.schedule(["ZZZZ"], cycle_days=0)
+        self.svc.schedule(["ZZZZ"], cycle_days=0, allow_routine=True)
         self.assertEqual(self.svc.run_once()["status"], "confirmed_empty")
         self.assertEqual(self.svc.read("ZZZZ")["status"], "confirmed_empty")
         self.clock.advance(6)  # gate spacing
-        self.svc.schedule(["YYYY"], cycle_days=0)
+        self.svc.schedule(["YYYY"], cycle_days=0, allow_routine=True)
         self.assertEqual(self.svc.run_once()["status"], "unsupported")
         self.assertEqual(self.svc.read("YYYY")["status"], "unsupported")
         # negative cache: scheduler skips, reads admit nothing

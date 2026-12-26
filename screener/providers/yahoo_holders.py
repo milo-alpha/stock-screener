@@ -1,12 +1,20 @@
-"""Yahoo holders containment (Phase 1 + Sol H4): scheduler-only.
+"""Yahoo holders containment: DIAGNOSTICS ONLY (2026-12-26).
 
-Read path never calls Yahoo and never admits a job (H4: no UI/read
-trigger): it serves the vendor cache (fresh/stale) and reports
-pending only when the scheduler already queued a refresh. The
-scheduler distributes a sweep over a 7-day cycle; the gated worker
-(1 in flight, 1 req/5s, durable 429 cooldown) is the only Yahoo
-contact. Yahoo stays a contained display fallback -- it never
-merges into or overwrites SEC 13F fields, counts or rule inputs.
+Sol/Neon consensus: SEC 13F is the primary/canonical ownership
+source; Yahoo is demoted to diagnostics only -- never canonical,
+never in any median/bucket, never a CAN SLIM I input, values
+above 100% shown unclipped as diagnostic only. Zero routine
+Yahoo jobs: schedule() enqueues nothing unless the caller
+explicitly passes allow_routine=True (CLI requires
+--allow-routine-yahoo); the default is a recorded no-op.
+cancel_pending_routine_jobs() retires previously queued routine
+jobs without running the worker.
+
+Read path never calls Yahoo and never admits a job: it serves
+the vendor cache (fresh/stale) and reports pending only when a
+job was already queued. The gated worker (1 in flight,
+1 req/5s, durable 429 cooldown) is the only Yahoo contact and
+is not run routinely.
 
 Kill switch: SCREENER_YAHOO_DISABLED=1 stops scheduling and the
 worker; cached last-good data keeps serving until its hard TTL.
@@ -87,13 +95,14 @@ class HoldersService:
 
     # ------------------------------------------------------- H4 scheduler
     def schedule(self, symbols, cycle_days=7.0, start_at=None,
-                 force=False):
-        """Scheduler-only sweep, spread evenly over the cycle.
+                 force=False, allow_routine=False):
+        """Routine sweep -- DISABLED by default (diagnostics only).
 
-        Fresh/negative cache entries are skipped (unless force);
-        single-flight job keys make re-scheduling idempotent. The
-        gate/cooldown still wins in the worker -- scheduling 518
-        symbols never means 518 upstream calls at once.
+        Zero routine Yahoo jobs (2026-12-26 consensus): without
+        explicit allow_routine=True this enqueues nothing and
+        records the no-op. With it, the legacy scheduler-only
+        sweep applies (fresh/negative skipped unless force,
+        single-flight keys, gate/cooldown wins in the worker).
         """
         seen, ordered = set(), []
         for sym in symbols:
@@ -103,6 +112,19 @@ class HoldersService:
         start = self.clock() if start_at is None else start_at
         enqueued = already = skipped = 0
         run_ats = {}
+        if not allow_routine:
+            result = {"status": "routine_yahoo_disabled",
+                      "symbols": len(ordered), "enqueued": 0,
+                      "alreadyActive": 0,
+                      "skipped": len(ordered),
+                      "cycleDays": cycle_days,
+                      "diagnosticOnly": True, "canonical": False,
+                      "reason": "Yahoo demoted to diagnostics "
+                                "only; zero routine jobs; pass "
+                                "allow_routine=True explicitly "
+                                "to enqueue"}
+            self._record_schedule(result)
+            return result
         if disabled():
             result = {"status": "disabled", "symbols": len(ordered),
                       "enqueued": 0, "alreadyActive": 0,
@@ -148,14 +170,37 @@ class HoldersService:
         except Exception:
             pass  # audit table is evidence, not a scheduling gate
 
-    def schedule_universe(self, cycle_days=7.0, force=False):
-        """Schedule every active ticker in the security registry."""
+    def schedule_universe(self, cycle_days=7.0, force=False,
+                          allow_routine=False):
+        """Schedule every active ticker (no-op unless allowed)."""
         rows = self.jobs.conn.execute(
             "SELECT id_value FROM security_identifiers "
             "WHERE id_type='ticker' AND valid_to IS NULL "
             "ORDER BY id_value").fetchall()
         return self.schedule([r[0] for r in rows],
-                             cycle_days=cycle_days, force=force)
+                             cycle_days=cycle_days, force=force,
+                             allow_routine=allow_routine)
+
+    def cancel_pending_routine_jobs(self):
+        """Retire pending routine Yahoo jobs; never runs worker.
+
+        Pending yahoo_holders jobs are marked dead with the
+        demotion reason. Done/failed history is untouched.
+        """
+        before = dict(self.jobs.conn.execute(
+            "SELECT state,COUNT(*) FROM jobs WHERE kind=? "
+            "GROUP BY state", (JOB_KIND,)).fetchall())
+        cur = self.jobs.conn.execute(
+            "UPDATE jobs SET state='dead',"
+            "last_error='routine_yahoo_demoted_diagnostics_only',"
+            "updated_at=? WHERE kind=? AND state='pending'",
+            (self.clock(), JOB_KIND))
+        after = dict(self.jobs.conn.execute(
+            "SELECT state,COUNT(*) FROM jobs WHERE kind=? "
+            "GROUP BY state", (JOB_KIND,)).fetchall())
+        return {"status": "ok", "cancelledPending": cur.rowcount,
+                "before": before, "after": after,
+                "workerRun": False, "diagnosticOnly": True}
 
     # ---------------------------------------------------------- worker path
     def run_once(self):
@@ -316,10 +361,14 @@ def display_fallback(sec_state, holders_env, deadline_passed=False,
             "fresh", "stale") or not holders_env.get("data"):
         return None
     return {"displayFallback": {
-                "source": "Yahoo Finance holders (fallback/descriptive)",
+                "source": "Yahoo Finance holders (diagnostics "
+                          "only, never canonical)",
+                "diagnosticOnly": True, "canonical": False,
+                "neverMedianBucketOrI": True,
                 "status": holders_env["status"],
                 "reportDate": holders_env.get("reportDate"),
                 "fetchedAt": holders_env.get("fetchedAt"),
                 "holders": holders_env["data"]},
             "mergedIntoSec": False,
+            "diagnosticOnly": True, "canonical": False,
             "secState": sec_state}

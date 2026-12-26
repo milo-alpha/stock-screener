@@ -58,3 +58,10 @@ remains the fallback so a host outage never blanks the panel.
 
 Hosting yes/no, provider, public-vs-token API exposure, and whether
 any scheduled worker is authorised. Silence = stay on A.
+
+## Status update (2026-12-26)
+
+Reviewed under the ownership next-steps go-ahead; decision
+unchanged: design only. No paid deploy, no account creation,
+no schedule was created. Recommendation remains A (stay
+embedded) until Karlos picks otherwise.

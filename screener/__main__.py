@@ -28,11 +28,42 @@ def main():
     hw.add_argument("--once", action="store_true",
                     help="process at most one job (default: drain due jobs)")
     hs = sub.add_parser("holders-schedule",
-                        help="H4 scheduler-only Yahoo sweep over a cycle")
+                        help="Yahoo routine sweep: DISABLED by "
+                             "default (diagnostics only, zero "
+                             "routine jobs)")
     hs.add_argument("symbols", nargs="*",
                     help="symbols (default: whole registry universe)")
     hs.add_argument("--cycle-days", type=float, default=7.0)
     hs.add_argument("--force", action="store_true")
+    hs.add_argument("--allow-routine-yahoo", action="store_true",
+                    help="explicitly opt in to enqueueing routine "
+                         "Yahoo jobs (default: enqueue nothing)")
+    sub.add_parser("holders-cancel-routine",
+                   help="retire pending routine Yahoo jobs "
+                        "(never runs the worker)")
+    odist = sub.add_parser(
+        "ownership-distribution",
+        help="SEC 13F primary ownership distribution export "
+             "from pinned profile (diagnostic-only)")
+    odist.add_argument("--in", dest="in_path",
+                       default="outputs/ownership-profile.json")
+    odist.add_argument("--out",
+                       default="outputs/ownership-distribution.json")
+    oadv = sub.add_parser(
+        "ownership-adviser-mapping",
+        help="N-CEN/ADV exact adviser mapping (fail-closed, "
+             "source facts only, no mandate labels)")
+    oadv.add_argument("--download", action="store_true",
+                      help="sequentially download/cache SEC "
+                           "N-CEN + ADV sources first")
+    oadv.add_argument("--cache-dir",
+                      default="data/adviser_mapping")
+    sub.add_parser("ownership-conflict-pack",
+                   help="blinded conflict-audit pack + internal "
+                        "two-axis labels (not human)")
+    sub.add_parser("i-v2-shadow",
+                   help="I v2 candidate shadow ledger + v1 "
+                        "migration (never gates)")
     bp = sub.add_parser("sec13f-backfill-plan",
                         help="H2 eight-quarter 13F backfill plan")
     bp.add_argument("--latest-period", default=None)
@@ -511,7 +542,46 @@ def main():
             out = OPS.run_drills(conn, system_clock)
         print(json.dumps(out, ensure_ascii=False))
         return
-    if args.cmd in ("holders", "holders-worker", "holders-schedule"):
+    if args.cmd in ("ownership-distribution",
+                    "ownership-adviser-mapping",
+                    "ownership-conflict-pack", "i-v2-shadow"):
+        from .storage import connect
+        from .storage.clock import system_clock
+        if args.cmd == "ownership-distribution":
+            from .ownership_distribution import export_distribution
+            out = export_distribution(args.in_path, args.out)
+        elif args.cmd == "ownership-adviser-mapping":
+            from . import adviser_mapping as AM
+            manifest = None
+            if args.download:
+                manifest = AM.download_sources(args.cache_dir)
+                if manifest.get("status") != "ok":
+                    print(json.dumps(manifest, ensure_ascii=False))
+                    raise SystemExit(2)
+                ncen_zips = manifest["ncenZips"]
+                adv_zips = manifest["advZips"]
+            else:
+                cache = Path(args.cache_dir)
+                ncen_zips = [str(cache / f"{q}_ncen.zip")
+                             for q in AM.DEFAULT_QUARTERS]
+                adv_zips = [str(p) for p in sorted(
+                    cache.glob("ia*.zip"))]
+            out = AM.build_adviser_mapping(
+                connect(), system_clock, ncen_zips, adv_zips)
+            if manifest:
+                out["sources"] = manifest["sources"]
+        elif args.cmd == "ownership-conflict-pack":
+            from .conflict_audit_pack import build_pack
+            out = build_pack(connect(), system_clock)
+        else:
+            from .i_v2_shadow import compute_v2_shadow
+            out = compute_v2_shadow(connect(), system_clock)
+        print(json.dumps(out, ensure_ascii=False))
+        if out.get("status") != "ok":
+            raise SystemExit(2)
+        return
+    if args.cmd in ("holders", "holders-worker", "holders-schedule",
+                    "holders-cancel-routine"):
         from .storage import connect
         from .storage.clock import system_clock
         from .providers.yahoo_holders import HoldersService
@@ -519,11 +589,18 @@ def main():
         if args.cmd == "holders":
             for s in args.symbols:
                 print(json.dumps(svc.read(s), ensure_ascii=False))
+        elif args.cmd == "holders-cancel-routine":
+            print(json.dumps(svc.cancel_pending_routine_jobs(),
+                             ensure_ascii=False))
         elif args.cmd == "holders-schedule":
-            out = (svc.schedule(args.symbols, cycle_days=args.cycle_days,
-                                force=args.force) if args.symbols else
-                   svc.schedule_universe(cycle_days=args.cycle_days,
-                                         force=args.force))
+            out = (svc.schedule(
+                args.symbols, cycle_days=args.cycle_days,
+                force=args.force,
+                allow_routine=args.allow_routine_yahoo)
+                if args.symbols else
+                svc.schedule_universe(
+                    cycle_days=args.cycle_days, force=args.force,
+                    allow_routine=args.allow_routine_yahoo))
             print(json.dumps(out, ensure_ascii=False))
         else:
             while True:
