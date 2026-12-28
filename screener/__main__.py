@@ -71,6 +71,20 @@ def main():
     chal.add_argument("--out", default=None,
                       help="also write full JSON incl. "
                            "latestRows to this path")
+    sub.add_parser("conflict-audit-batch30",
+                   help="blinded 30-case conflict audit batch")
+    for _name, _help in (
+            ("conflict-audit-import",
+             "import reviewer/adjudicator labels JSON"),
+            ("prospectus-signoff-import",
+             "import prospectus signoff JSON")):
+        _p = sub.add_parser(_name, help=_help)
+        _p.add_argument("path")
+        _p.add_argument("--kind", default="reviewer")
+    sub.add_parser("conflict-audit-checkpoint",
+                   help="audit agreement/precision checkpoint")
+    sub.add_parser("prospectus-pilot",
+                   help="10-series prospectus mandate pilot")
     bp = sub.add_parser("sec13f-backfill-plan",
                         help="H2 eight-quarter 13F backfill plan")
     bp.add_argument("--latest-period", default=None)
@@ -552,7 +566,12 @@ def main():
     if args.cmd in ("ownership-distribution",
                     "ownership-adviser-mapping",
                     "ownership-conflict-pack", "i-v2-shadow",
-                    "i-challenger-shadow"):
+                    "i-challenger-shadow",
+                    "conflict-audit-batch30",
+                    "conflict-audit-import",
+                    "conflict-audit-checkpoint",
+                    "prospectus-pilot",
+                    "prospectus-signoff-import"):
         from .storage import connect
         from .storage.clock import system_clock
         if args.cmd == "ownership-distribution":
@@ -594,6 +613,25 @@ def main():
                     encoding="utf-8")
             out = {k: v for k, v in out.items()
                    if k != "latestRows"}
+        elif args.cmd.startswith(("conflict-audit",
+                                  "prospectus")):
+            from . import audit_pilot as AP
+            conn = connect()
+            if args.cmd == "conflict-audit-batch30":
+                out = AP.build_batch30(conn, system_clock)
+            elif args.cmd == "conflict-audit-import":
+                out = AP.import_reviews(
+                    conn, system_clock,
+                    json.loads(Path(args.path).read_text()),
+                    kind=args.kind)
+            elif args.cmd == "conflict-audit-checkpoint":
+                out = AP.audit_checkpoint(conn, system_clock)
+            elif args.cmd == "prospectus-pilot":
+                out = AP.run_prospectus_pilot(conn, system_clock)
+            else:
+                out = AP.import_signoffs(
+                    conn, system_clock,
+                    json.loads(Path(args.path).read_text()))
         else:
             from .i_v2_shadow import compute_v2_shadow
             out = compute_v2_shadow(connect(), system_clock)

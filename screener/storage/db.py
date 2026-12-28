@@ -11,6 +11,31 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (15, """
+-- Items 1+2 (2026-12-28): blinded 30-case conflict audit +
+-- prospectus mandate pilot. Diagnostic/shadow; I v1 untouched.
+CREATE TABLE IF NOT EXISTS conflict_audit_batch30 (
+    batch_id TEXT NOT NULL, blind_id TEXT NOT NULL,
+    symbol TEXT NOT NULL, stratum TEXT NOT NULL,
+    frame_count INTEGER NOT NULL, updated_at REAL NOT NULL,
+    PRIMARY KEY (batch_id, blind_id));
+CREATE TABLE IF NOT EXISTS conflict_audit_reviews (
+    batch_id TEXT NOT NULL, blind_id TEXT NOT NULL,
+    reviewer TEXT NOT NULL, kind TEXT NOT NULL,
+    comparability TEXT NOT NULL, finding TEXT,
+    rationale TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL,
+    PRIMARY KEY (batch_id, blind_id, reviewer, kind));
+CREATE TABLE IF NOT EXISTS prospectus_pilot (
+    series_id TEXT PRIMARY KEY, suspicion TEXT NOT NULL,
+    disposition TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    supported_final INTEGER NOT NULL DEFAULT 0,
+    signoff_json TEXT, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS prospectus_signoffs (
+    series_id TEXT NOT NULL, reviewer TEXT NOT NULL,
+    agree INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (series_id, reviewer));
+"""),
     (14, """
 -- Ownership next (2026-12-26): N-CEN/ADV adviser edges (as-filed
 -- source facts only, no mandate labels), conflict-audit internal
