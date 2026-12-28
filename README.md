@@ -75,6 +75,20 @@ Chart payloads (pattern-active + Minervini 8/8) exported to
 `outputs/charts/<SYMBOL>.json` (120 bars).
 Run: `python3 -m screener scan --offline --suffix _phase2`
 
+## Pattern completion + RR engine (2026-12-28, engine side only)
+`muse.chart_patterns.v3` + `muse.pattern_engine.v1`: triple/multiple
+top/bottom, inverse cup-handle, rounding bottom/top, named horizontal
+S/R + TL support/resistance (strong = flag), channel up/down split,
+symmetric-triangle context variants (generic wedge = alias). Every
+pattern: status forming/just_breakout/confirmed/extended/expired,
+quality 0-100 (geometric fit, not probability), trigger/invalidation/
+target, RR long/short with unknown reasons. Daily/weekly/monthly from
+daily bars (incomplete final period excluded); 1H/4H
+unavailable_no_source. Run:
+`python3 -m screener pattern-scan --offline` -> `outputs/pattern-scan.json`;
+scan rows gain `patternScan{best_active,best_rr,counts_by_timeframe}`.
+Audit + definitions: `docs/pattern-audit-rr.md`. Descriptive, unvalidated.
+
 VCP gates (Neon decision A + polish, 2026-12-15): `min_first_depth=0.03`
 (first contraction ≥3%, **provisional pending forward validation over
 30 events** — rejects pivot-noise micro-contractions such as PTC

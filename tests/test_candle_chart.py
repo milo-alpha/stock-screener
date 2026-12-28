@@ -139,7 +139,8 @@ class TestChartPatterns(unittest.TestCase):
         self.assertIn("DESCENDING_TRIANGLE", chart_patterns(desc)[1])
         sym = path_df([(0, 100), (10, 115), (20, 85), (30, 110),
                        (40, 90), (50, 106), (60, 94), (68, 100)])
-        self.assertIn("SYMMETRIC_TRIANGLE", chart_patterns(sym)[1])
+        # prior +15% run into the triangle -> bullish-context variant
+        self.assertIn("SYMMETRIC_TRIANGLE_BULLISH", chart_patterns(sym)[1])
 
     def test_flags(self):
         bull = path_df([(0, 90), (30, 90), (40, 110), (48, 104),
@@ -156,7 +157,8 @@ class TestChartPatterns(unittest.TestCase):
     def test_channel_and_rectangle(self):
         chan = path_df([(0, 95), (10, 100), (20, 90), (30, 105), (40, 95),
                         (50, 110), (60, 100), (70, 108)])
-        self.assertIn("CHANNEL", chart_patterns(chan)[1])
+        # rising parallel rails -> CHANNEL_UP split (alias CHANNEL)
+        self.assertIn("CHANNEL_UP", chart_patterns(chan)[1])
         rect = path_df([(0, 102), (10, 110), (20, 95), (30, 110),
                         (40, 95), (50, 110), (60, 96), (68, 102)])
         self.assertIn("RECTANGLE", chart_patterns(rect)[1])

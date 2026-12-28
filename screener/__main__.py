@@ -17,6 +17,13 @@ def main():
     sc.add_argument("--publish-release", action="store_true",
                     help="Phase 2: attach stable securityIds and atomically "
                          "publish this scan as the current release")
+    ps = sub.add_parser("pattern-scan",
+                        help="multi-timeframe (daily/weekly/monthly) "
+                             "pattern + RR export from cached daily bars; "
+                             "1H/4H unavailable (no source, no scraping)")
+    ps.add_argument("--offline", action="store_true")
+    ps.add_argument("--limit", type=int, default=None)
+    ps.add_argument("--out", default="outputs/pattern-scan.json")
     fb = sub.add_parser("fetch-bundle",
                         help="fetch CNN+FRED into immutable data/bundles/<ts>/")
     fb.add_argument("--input-start", default=SENT.FRED_INPUT_START)
@@ -668,6 +675,41 @@ def main():
                 if args.once or res is None or res.get("status") in (
                         "disabled", "gate_blocked", "rate_limited"):
                     break
+        return
+    if args.cmd == "pattern-scan":
+        from . import data as D
+        from .pattern_engine import build_pattern_scan
+        snap = D.fetch_universe(offline=args.offline)
+        constituents = snap["constituents"][:args.limit] if args.limit \
+            else snap["constituents"]
+        bars_map = D.fetch_all_bars([c["symbol"] for c in constituents],
+                                    offline=args.offline)
+        from collections import Counter
+        lasts = Counter(b["dates"][-1] for b in bars_map.values()
+                        if b.get("dates"))
+        as_of = lasts.most_common(1)[0][0] if lasts else None
+        from . import rules as R
+        trend_ok_map = {}
+        for c in constituents:
+            b = bars_map.get(c["symbol"]) or {}
+            bars = {"open": b.get("open") or b.get("close") or [],
+                    "close": b.get("close") or [], "high": b.get("high") or [],
+                    "low": b.get("low") or [], "volume": b.get("volume") or []}
+            mv = R.minervini(bars, None)
+            trend_ok_map[c["symbol"]] = all(
+                mv["rules"][k]["status"] == "pass" for k in
+                ("price_above_150_200", "price_above_50", "above_52w_low"))
+        export = build_pattern_scan(bars_map, constituents, as_of=as_of,
+                                    trend_ok_map=trend_ok_map)
+        out = Path(args.out); out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(export, ensure_ascii=False, indent=1))
+        print(json.dumps({"as_of": as_of, "out": str(out),
+                          "universe": export["universe_count"],
+                          "bars_available": export["bars_available"],
+                          "stocks_with_best_active":
+                              export["stocks_with_best_active"],
+                          "counts_flat": export["counts_flat"]},
+                         ensure_ascii=False))
         return
     if args.cmd == "fetch-bundle":
         b = SENT.create_input_bundle(input_start=args.input_start)

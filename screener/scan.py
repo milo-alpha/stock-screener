@@ -7,6 +7,7 @@ from . import data as D
 from . import rules as R
 from .edgar import eps_growth_c, annual_a
 from . import patterns as P
+from . import pattern_engine as PE
 from . import candle as CD
 from . import sentiment_fetch as SENT_FETCH
 from . import sentiment_replica as SENT_REPLICA
@@ -314,6 +315,8 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
         df = pd.DataFrame(bars)  # built once per symbol, shared read-only
         pat = P.evaluate_pattern(df, trend_ok)
         chart_pat = P.evaluate_chart_patterns(df, trend_ok)
+        pattern_scan = PE.compact_pattern_scan(PE.evaluate_timeframes(
+            b or {}, trend_ok, daily_chart=chart_pat, daily_pat=pat))
         _lv = P.chart_levels(df)
         _levels = [pat.get("pivot"), pat.get("invalidation")]
         for _cp in ([chart_pat["primary"]] if chart_pat["primary"] else []) + chart_pat["secondary"]:
@@ -338,6 +341,7 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
             "spark20": spark20(bars["close"]),
             "finvizUrl": finviz_url(s), "pat": pat_out,
             "candle": candle, "chartPat": chart_pat,
+            "patternScan": pattern_scan,
             "close": bars["close"][-1] if bars["close"] else None,
             "lastBarDate": b["dates"][-1] if b and b["dates"] else None,
             "rs": ratings.get(s), "rs_exclusion": rs["exclusions"].get(s),
@@ -406,7 +410,8 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
         "evidenceCutoffAt": evidence_cutoff.isoformat(),
         "seriesSnapshotId": sid, "ruleVersions": {**R.RULE_VERSIONS, "patterns": P.PATTERN_VERSION,
                          "candle": CD.CANDLE_VERSION,
-                         "chartPatterns": P.CHART_PATTERN_VERSION},
+                         "chartPatterns": P.CHART_PATTERN_VERSION,
+                         "patternEngine": PE.PATTERN_ENGINE_VERSION},
         "universe": "S&P 500 ∪ NASDAQ-100 ∪ Dow Jones Industrial Average (union, deduped by symbol)",
         "universeDetail": {"indexCounts": snap.get("indexCounts"),
                            "unionCount": snap.get("count"),
@@ -465,6 +470,16 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
         "candleSignalNames": sum(1 for r in results if r["candle"]["signals"]),
         "chartPatternCounts": chart_counts,
         "chartPatternPrimary": sum(1 for r in results if r["chartPat"]["primary"]),
+        "patternScanCounts": {
+            tf: {k: sum(r["patternScan"]["counts_by_timeframe"][tf].get(k, 0)
+                        for r in results)
+                 for k in sorted({k for r in results for k in
+                                  r["patternScan"]["counts_by_timeframe"][tf]})}
+            for tf in PE.TIMEFRAMES},
+        "patternScanStocksWithBestActive": sum(
+            1 for r in results if r["patternScan"]["best_active"]),
+        "patternScanIntraday": {"1H": "unavailable_no_source",
+                                "4H": "unavailable_no_source"},
         "results": results,
     }
     report["patternEvents"] = EV.upsert_events(results, bars_map, as_of)
@@ -611,6 +626,12 @@ def render_markdown(rep: dict) -> str:
             lines.append(f"| {r['symbol']} | {q['name_zh']} | {q['direction']} | {q['status']} | "
                          f"{q['dist_pct']} | {q['neckline']} | {q['invalidation']} | {q['target']} | "
                          f"{r['rs']['rating'] if r['rs'] else '—'} |")
+    lines += ["", f"## 多週期形態 + RR（{PE.PATTERN_ENGINE_VERSION}，描述性，非建議）", "",
+              f"- 有 best/active RR {rep.get('patternScanStocksWithBestActive')} 檔；"
+              f"1H/4H unavailable（無盤中源，不抓取）；quality = 幾何吻合度，非勝率", "",
+              f"- daily: {((rep.get('patternScanCounts') or {}).get('daily'))}", "",
+              f"- weekly: {((rep.get('patternScanCounts') or {}).get('weekly'))}", "",
+              f"- monthly: {((rep.get('patternScanCounts') or {}).get('monthly'))}", ""]
     sent=rep.get("sentiment") or {}; cnn=sent.get("cnnFearGreed") or {}
     prim=sent.get("primary") or {}; repl=sent.get("replica") or {}
     br=sent.get("breadth") or {}; proxy=sent.get("museProxy") or {}
