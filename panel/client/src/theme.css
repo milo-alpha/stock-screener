@@ -1,0 +1,64 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --font-mono: ui-monospace, "SF Mono", "Space Mono", Menlo, Consolas, monospace;
+}
+
+:root {
+  color-scheme: light;
+  /* Stitch reference palette (user-supplied design): warm cream, deep rust
+     primary, teal gain, red loss. */
+  --bg: #fcf9f5;
+  --surface: #ffffff;
+  --surface-low: #f6f3ef;
+  --surface-container: #f0ede9;
+  --text: #1c1c1a;
+  --dim: #57423c;
+  --faint: #715952;
+  --border: #ead9d2;
+  --accent: #781f00;
+  --accent-dark: #5f1600;
+  --accent-container: #9a3412;
+  --accent-soft: #fcdcd3;
+  --on-accent: #ffffff;
+  --green: #006a63;
+  --green-bg: #e0f7f4;
+  --red: #ba1a1a;
+  --red-bg: #ffdad6;
+  --grey-bg: #f0ede9;
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "PingFang TC", "PingFang HK", "Microsoft JhengHei",
+    "Noto Sans TC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 36px;
+  }
+}

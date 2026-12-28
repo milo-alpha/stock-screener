@@ -562,3 +562,11 @@ byte-unchanged, ledger 92/423/3.
   (latest slice pass 40 / fail 473 / unknown 5) + v1 migration
   matrix; never gates, Yahoo/N-CEN not inputs.
 - Hosting: design only, no deploy/account/schedule.
+
+## Monorepo: panel source (2026-12-28)
+
+Panel source lives in `panel/` (client/server/drizzle/configs); the live
+Space at `~/workspace/ts-spaces/stock-screener` is the deployment target,
+never symlinked. `scripts/panel-sync.sh check|deploy|sync-back` keeps the
+two in sync with a drift check; embedded data releases and runtime state
+(`app.db`, `node_modules`) are gitignored. See `docs/monorepo.md`.

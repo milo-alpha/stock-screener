@@ -1,0 +1,8 @@
+{
+  "description": "A mobile-first stock screener app for the 518-stock union of S&P 500, NASDAQ-100 and Dow Jones constituents, with index membership filter/badges, Muse RS ratings, Minervini and CAN SLIM style filters, sector, sparklines, Finviz links and a saved watchlist.",
+  "entry": "client/dist/index.html",
+  "name": "Stock Screener",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "stock-screener"
+}
