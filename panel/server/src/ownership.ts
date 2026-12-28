@@ -385,7 +385,21 @@ export function ownershipFor(symbol: string): OwnershipProfile {
     trend4q: row.trend4q ?? null,
     fundLens: row.fundLens ?? null,
     insider,
-    def14a: row.def14a ?? null,
+    // Embedded export omits null fields on unknown rows; normalize to
+    // explicit nulls (unknown stays unknown, never undefined).
+    def14a: row.def14a
+      ? {
+          status: row.def14a.status,
+          reason: row.def14a.reason ?? null,
+          groupShares: row.def14a.groupShares ?? null,
+          groupPct: row.def14a.groupPct ?? null,
+          filedDate: row.def14a.filedDate ?? null,
+          accession: row.def14a.accession ?? null,
+          ageDays: row.def14a.ageDays ?? null,
+          stale: row.def14a.stale ?? null,
+          headlineHidden: row.def14a.headlineHidden ?? null,
+        }
+      : null,
     // FERG/GEV carry a NO-FILING placeholder row in the export;
     // never render it as a filing — surface the typed empty state.
     schedule13dg: row.schedule13dg

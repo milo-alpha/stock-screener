@@ -26,11 +26,12 @@ handled either way).
 """
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-from ..storage.jobs import JobStore
+from ..storage.jobs import JobStore, StaleLease
 from ..storage.provider_gate import ProviderGate, Cooldown, GateBusy, parse_retry_after
 from ..storage.vendor_cache import VendorCache
 
@@ -63,12 +64,17 @@ def job_key(symbol):
 
 
 class HoldersService:
-    def __init__(self, conn, clock, transport=None):
+    def __init__(self, conn, clock, transport=None,
+                 heartbeat_interval=20.0):
         self.jobs = JobStore(conn, clock)
         self.gate = ProviderGate(conn, clock)
         self.cache = VendorCache(conn, clock)
         self.clock = clock
         self.transport = transport or YahooTransport()
+        # Job+gate leases are 60s; a slow transport (cookie+crumb+
+        # quoteSummary, 20s timeout each) can outlive them. A
+        # heartbeat thread extends both while the fetch runs.
+        self.heartbeat_interval = heartbeat_interval
 
     # ------------------------------------------------------------ read path
     def read(self, symbol):
@@ -203,8 +209,41 @@ class HoldersService:
                 "workerRun": False, "diagnosticOnly": True}
 
     # ---------------------------------------------------------- worker path
+    def _heartbeat_loop(self, stop, job, token, path):
+        """Extend job+gate leases from a side connection.
+
+        sqlite connections are thread-bound, so file-backed DBs get
+        a fresh connection here (path resolved on the main thread);
+        :memory: DBs skip the thread -- fencing below still guards
+        correctness.
+        """
+        if not path:
+            return
+        from ..storage.db import connect
+        conn = connect(path)
+        try:
+            jobs, gate = JobStore(conn, self.clock), \
+                ProviderGate(conn, self.clock)
+            while not stop.wait(self.heartbeat_interval):
+                try:
+                    jobs.heartbeat(job["id"], job["lease_token"])
+                    gate.heartbeat(PROVIDER, token)
+                except Exception:
+                    return  # lease lost; fencing handles the rest
+        finally:
+            conn.close()
+
     def run_once(self):
-        """Process one due job. Returns a result dict, or None if idle."""
+        """Process one due job. Returns a result dict, or None if idle.
+
+        Ordering/fencing: cache writes happen only after a fenced
+        job heartbeat proves this worker still owns the lease, the
+        fenced complete/reschedule/fail follows, and the gate slot
+        is released LAST -- never before cache+complete, which let
+        the next worker fetch while this one was still writing, and
+        a lease-lost worker previously wrote stale cache data and
+        then crashed on StaleLease from complete().
+        """
         if disabled():
             return {"status": "disabled"}
         job = self.jobs.claim(kind=JOB_KIND)
@@ -215,39 +254,91 @@ class HoldersService:
             token = self.gate.acquire(PROVIDER)
         except (Cooldown, GateBusy) as e:
             # No upstream call made; retry when the gate opens.
-            self.jobs.reschedule(job["id"], job["lease_token"], e.retry_at,
-                                 error=type(e).__name__)
+            try:
+                self.jobs.reschedule(job["id"], job["lease_token"],
+                                     e.retry_at,
+                                     error=type(e).__name__)
+            except StaleLease:
+                return {"status": "stale_lease", "symbol": symbol}
             return {"status": "gate_blocked", "symbol": symbol,
                     "retryAt": e.retry_at}
+        gate_release = {"success": True, "skip": False}
+        stop = threading.Event()
+        beater = None
+        if self.heartbeat_interval:
+            try:
+                rows = self.jobs.conn.execute(
+                    "PRAGMA database_list").fetchall()
+                db_path = rows[0][2] if rows else None
+            except Exception:
+                db_path = None
+            beater = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(stop, job, token, db_path), daemon=True)
+            beater.start()
         try:
-            payload = self.transport.fetch_holders(symbol)
-        except RateLimited as e:
-            until = self.gate.record_429(PROVIDER, token, e.retry_after)
-            self.jobs.reschedule(job["id"], job["lease_token"], until,
-                                 error="rate_limited")
-            return {"status": "rate_limited", "symbol": symbol,
-                    "cooldownUntil": until}
-        except Unsupported:
-            self.gate.release(PROVIDER, token)
-            self.cache.put_negative(PROVIDER, DATASET, symbol, "unsupported")
-            self.jobs.complete(job["id"], job["lease_token"])
-            return {"status": "unsupported", "symbol": symbol}
-        except ConfirmedEmpty:
-            self.gate.release(PROVIDER, token)
-            self.cache.put_negative(PROVIDER, DATASET, symbol,
-                                    "confirmed_empty")
-            self.jobs.complete(job["id"], job["lease_token"])
-            return {"status": "confirmed_empty", "symbol": symbol}
-        except Exception as e:  # timeout/parse/5xx: last-good untouched
-            self.gate.release(PROVIDER, token, success=False)
-            state = self.jobs.fail(job["id"], job["lease_token"], e)
-            return {"status": "error", "symbol": symbol, "jobState": state,
-                    "error": str(e)}
-        self.gate.release(PROVIDER, token)
-        self.cache.put_ok(PROVIDER, DATASET, symbol, payload,
-                          report_date=payload.get("reportDate"))
-        self.jobs.complete(job["id"], job["lease_token"])
-        return {"status": "ok", "symbol": symbol}
+            try:
+                payload = self.transport.fetch_holders(symbol)
+            except RateLimited as e:
+                # Cooldown recorded even if the slot was reclaimed
+                # (provider_gate); reschedule is fenced.
+                gate_release["skip"] = True  # record_429 owns slot
+                until = self.gate.record_429(PROVIDER, token,
+                                             e.retry_after)
+                try:
+                    self.jobs.reschedule(job["id"], job["lease_token"],
+                                         until, error="rate_limited")
+                except StaleLease:
+                    return {"status": "stale_lease", "symbol": symbol,
+                            "cooldownUntil": until}
+                return {"status": "rate_limited", "symbol": symbol,
+                        "cooldownUntil": until}
+            except (Unsupported, ConfirmedEmpty) as e:
+                status = ("unsupported" if isinstance(e, Unsupported)
+                          else "confirmed_empty")
+                try:
+                    self.jobs.heartbeat(job["id"], job["lease_token"])
+                except StaleLease:
+                    return {"status": "stale_lease", "symbol": symbol}
+                self.cache.put_negative(PROVIDER, DATASET, symbol,
+                                        status)
+                try:
+                    self.jobs.complete(job["id"], job["lease_token"])
+                except StaleLease:
+                    return {"status": "stale_lease", "symbol": symbol}
+                return {"status": status, "symbol": symbol}
+            except Exception as e:  # timeout/parse/5xx: last-good kept
+                gate_release["success"] = False
+                try:
+                    state = self.jobs.fail(job["id"],
+                                           job["lease_token"], e)
+                except StaleLease:
+                    return {"status": "stale_lease", "symbol": symbol}
+                gate_release["success"] = False
+                return {"status": "error", "symbol": symbol,
+                        "jobState": state, "error": str(e)}
+            try:
+                self.jobs.heartbeat(job["id"], job["lease_token"])
+            except StaleLease:
+                return {"status": "stale_lease", "symbol": symbol}
+            self.cache.put_ok(PROVIDER, DATASET, symbol, payload,
+                              report_date=payload.get("reportDate"))
+            try:
+                self.jobs.complete(job["id"], job["lease_token"])
+            except StaleLease:
+                return {"status": "stale_lease", "symbol": symbol}
+            return {"status": "ok", "symbol": symbol}
+        finally:
+            stop.set()
+            if beater is not None:
+                beater.join(timeout=1.0)
+            # Gate released last, fenced: a no-op if reclaimed.
+            # Rate-limited path: record_429 already cleared the
+            # slot / recorded cooldown; releasing success=True
+            # would reset the cooldown level, so skip it there.
+            if not gate_release["skip"]:
+                self.gate.release(PROVIDER, token,
+                                  success=gate_release["success"])
 
 
 def _public(env):

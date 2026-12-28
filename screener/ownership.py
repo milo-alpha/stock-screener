@@ -78,6 +78,11 @@ _QUALIFYING = ("(put_call IS NULL OR put_call='') "
                "AND COALESCE(share_type,'SH')='SH' "
                "AND COALESCE(shares,0)>0 "
                "AND cusip IS NOT NULL AND cusip<>''")
+# Same scope minus shares>0: amendment-replace resolution must see
+# zero-share supplement rows (they remove the base holding).
+_QUALIFYING_ANY_SHARES = ("(put_call IS NULL OR put_call='') "
+                          "AND COALESCE(share_type,'SH')='SH' "
+                          "AND cusip IS NOT NULL AND cusip<>''")
 
 
 def _iso(epoch):
@@ -881,28 +886,51 @@ def _agg_slice(conn, period, prior_period, cutoff):
 def _breadth(conn, accessions, period):
     """{manager: distinct qualifying CUSIPs} market-wide.
 
-    Streamed in accession chunks over the covering panel index
-    (same pattern as sec13f_bulk._agg_side): the temp-table join
-    + COUNT(DISTINCT) version timed out >110s on the 3.68M-row
-    table in this sandbox.
+    ``accessions`` is the effective {manager: [accession,...]} map
+    (a flat set is treated as one accession per manager-less row).
+    Amendment semantics match EdgarArchive._effective_13f: within
+    a manager, a later (adds_new_holdings) accession REPLACES the
+    base row for the same (cusip, discretion, title) key -- split
+    rows inside one accession sum, rows across accessions never
+    sum, and a zero-share supplement row removes the holding.
+    Streamed in accession chunks over the covering panel index.
     """
-    books = {}
-    accs = sorted(accessions)
+    if isinstance(accessions, dict):
+        rank = {acc: (mgr, i, len(accs) > 1)
+                for mgr, accs in accessions.items()
+                for i, acc in enumerate(accs)}
+    else:
+        rank = {acc: (None, 0, False) for acc in accessions}
+    books, deferred = {}, {}
+    accs = sorted(rank)
     for i in range(0, len(accs), 2000):
         chunk = accs[i:i + 2000]
         marks = ",".join("?" * len(chunk))
-        for manager, cusip in conn.execute(
-                "SELECT manager_cik,cusip FROM holdings_13f "
-                f"WHERE accession IN ({marks}) "
-                f"AND period_of_report=? AND {_QUALIFYING}",
-                [*chunk, period]):
-            book = books.get(manager)
-            if book is None:
-                book = books[manager] = set()
+        for acc, cusip, manager, shares, discretion, title in \
+                conn.execute(
+                    "SELECT accession,cusip,manager_cik,shares,"
+                    "discretion,title_of_class FROM holdings_13f "
+                    f"WHERE accession IN ({marks}) "
+                    f"AND period_of_report=? AND {_QUALIFYING_ANY_SHARES}",
+                    [*chunk, period]):
+            _, r, multi = rank.get(acc, (None, 0, False))
+            if multi:
+                key = (manager, cusip, discretion, title)
+                prev = deferred.get(key)
+                if prev is None or r > prev[0]:
+                    deferred[key] = [r, float(shares or 0)]
+                elif r == prev[0]:
+                    prev[1] += float(shares or 0)
+            elif (shares or 0) > 0:
+                book = books.setdefault(manager, set())
+                if len(book) <= BROAD_BOOK_CUSIPS:
+                    book.add(cusip)  # capped: badge/narrow only
+    for (manager, cusip, _d, _t), (_r, shares) in deferred.items():
+        if shares > 0:
+            book = books.setdefault(manager, set())
             if len(book) <= BROAD_BOOK_CUSIPS:
-                book.add(cusip)  # capped: badge/narrow only
+                book.add(cusip)
     return {m: len(cusips) for m, cusips in books.items()}
-
 
 def materialize_ownership(conn, clock, universe=None, period=None,
                           prior_period=None, cutoff=None):
@@ -961,8 +989,12 @@ def materialize_ownership(conn, clock, universe=None, period=None,
     # (period, cutoff, wanted-cusip-set hash); repeats load the
     # aggregate instead of rescanning ~14M holdings rows.
     # Payload is identical either way (asserted in tests).
+    # Semantics version in the hash: aggregates built before the
+    # amendment-replace fix (cross-accession sums) must miss and
+    # rebuild instead of being served as current.
     wanted_hash = hashlib.sha256(
-        ",".join(sorted(wanted)).encode()).hexdigest()
+        ("amendment-replace-v2:" + ",".join(sorted(wanted)))
+        .encode()).hexdigest()
     agg_ready = all(
         conn.execute(
             "SELECT 1 FROM ownership_agg_meta WHERE "
@@ -990,15 +1022,40 @@ def materialize_ownership(conn, clock, universe=None, period=None,
             if per is None:
                 continue
             books = {} if per == period else None
+            # Amendment replace (canonical semantics in
+            # EdgarArchive._effective_13f): managers with >1
+            # effective accession (adds_new_holdings supplement)
+            # are resolved per (cusip, discretion, title) key --
+            # later accession replaces, never sums across
+            # accessions, zero-share supplement removes. Only
+            # those managers are deferred, bounding memory.
+            rank = {acc: (i, len(accs_) > 1)
+                    for accs_ in eff_by_period[per].values()
+                    for i, acc in enumerate(accs_)}
+            deferred = {}
             acc_list = sorted(accs)
             for i in range(0, len(acc_list), 2000):
                 chunk = acc_list[i:i + 2000]
                 marks = ",".join("?" * len(chunk))
-                for cusip, manager, shares in conn.execute(
-                        "SELECT cusip,manager_cik,shares FROM "
-                        "holdings_13f WHERE accession IN "
-                        f"({marks}) AND period_of_report=? "
-                        f"AND {_QUALIFYING}", [*chunk, per]):
+                for acc, cusip, manager, shares, discretion, title \
+                        in conn.execute(
+                            "SELECT accession,cusip,manager_cik,"
+                            "shares,discretion,title_of_class FROM "
+                            "holdings_13f WHERE accession IN "
+                            f"({marks}) AND period_of_report=? "
+                            f"AND {_QUALIFYING_ANY_SHARES}",
+                            [*chunk, per]):
+                    r, multi = rank.get(acc, (0, False))
+                    if multi:
+                        key = (manager, cusip, discretion, title)
+                        prev = deferred.get(key)
+                        if prev is None or r > prev[0]:
+                            deferred[key] = [r, float(shares or 0)]
+                        elif r == prev[0]:
+                            prev[1] += float(shares or 0)
+                        continue
+                    if not (shares or 0) > 0:
+                        continue
                     if books is not None:
                         book = books.get(manager)
                         if book is None:
@@ -1007,6 +1064,18 @@ def materialize_ownership(conn, clock, universe=None, period=None,
                             book.add(cusip)
                     if cusip in wanted:
                         holdings[per][cusip][manager] += float(shares)
+            for (manager, cusip, _d, _t), (_r, shares) in \
+                    deferred.items():
+                if not shares > 0:
+                    continue
+                if books is not None:
+                    book = books.get(manager)
+                    if book is None:
+                        book = books[manager] = set()
+                    if len(book) <= BROAD_BOOK_CUSIPS:
+                        book.add(cusip)
+                if cusip in wanted:
+                    holdings[per][cusip][manager] += shares
             if books is not None:
                 breadth = {m: len(c) for m, c in books.items()}
     finally:

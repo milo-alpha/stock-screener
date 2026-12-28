@@ -1,6 +1,7 @@
 """Phase 1 scan orchestration + JSON/Markdown report (FSD v3.3.2)."""
 from __future__ import annotations
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from . import data as D
@@ -14,6 +15,8 @@ from . import sentiment_replica as SENT_REPLICA
 from . import events as EV
 import pandas as pd, statistics
 from datetime import date as _date
+
+log = logging.getLogger(__name__)
 
 
 def finviz_url(symbol):
@@ -220,25 +223,113 @@ def sector_heatmap(results):
 
 def quick_screener(results, pat_counts):
     """快速篩選 counts. I enforced (i.public_13f_broadening.v1,
-    Karlos-directed 2026-12-22, promotion gate unmet) once pinned."""
-    evaluable = sum(1 for r in results
-                    if all(v in ("pass", "fail")
-                           for k, v in r["can_slim"]["rules"].items() if k != "I"))
-    eval_pass = sum(1 for r in results
-                    if r["can_slim"]["label"] == "可評估項全通過；I 待補")
+    Karlos-directed 2026-12-22, promotion gate unmet) once pinned.
+    Counts derive from the canonical rules.can_slim_counts so scan,
+    publish-finalize and the golden vectors agree; legacy keys keep
+    their phase (six non-I letters) denominator, final keys use all
+    seven letters including the engine-emitted final I."""
+    cc = R.can_slim_counts(results)
     return {
         "minervini8of8": sum(1 for r in results
                              if r["minervini"]["status"] == "pass"),
-        "canSlimCompletePass": sum(1 for r in results
-                                   if r["can_slim"]["label"] == "完整通過"),
-        "canSlimEvaluableCompletePass": eval_pass,
-        "canSlimEvaluable": evaluable,
+        "canSlimCompletePass": cc["completePass"],
+        "canSlimEvaluableCompletePass": cc["evaluableCompletePass"],
+        "canSlimEvaluable": cc["phaseEvaluable"],
+        "canSlimFinalEvaluable": cc["evaluable"],
+        "canSlimIFinal": cc["iFinal"],
         "canSlimLabel": "I 已 enforced（i.public_13f_broadening.v1；Karlos 2026-12-22 directed，promotion gate 未過）；完整通過計入 I",
         "vcpCandidates": pat_counts.get("vcpCandidates"),
         "cupHandleCandidates": pat_counts.get("cupHandleCandidates"),
         "custom": None,
         "customLabel": "自選篩選 n/a（watchlist 存面板 server，引擎無此數）",
     }
+
+
+def finalize_can_slim_report(report):
+    """Recompute report-level CAN SLIM aggregates from final rows.
+
+    Pinning I mutates rows after the scan computed unknownCounts /
+    quickScreener / dashboard; without this the published payload
+    carried final-I rows under pre-I counts. Call after pinning,
+    before publish/write. Returns the report."""
+    rows = report.get("results") or []
+    cc = R.can_slim_counts(rows)
+    report["unknownCounts"] = cc["unknownCounts"]
+    counts = report.setdefault("counts", {})
+    counts["fullyEvaluated"] = cc["evaluable"]
+    counts["phaseEvaluableCompleteCount"] = cc["phaseEvaluable"]
+    counts["canSlimCompletePass"] = cc["completePass"]
+    report["canSlimFinal"] = cc["iFinal"]
+    aligned = [r for r in rows
+               if r.get("dataStatus", "aligned") == "aligned"]
+    pat_counts = {k: counts.get(k) for k in
+                  ("vcpCandidates", "cupHandleCandidates")}
+    quick = quick_screener(aligned or rows, pat_counts)
+    report["quickScreener"] = quick
+    dash = report.get("dashboard")
+    if isinstance(dash, dict):
+        dash["quickScreener"] = quick
+    return report
+
+
+def _truncate_bars(bars, as_of):
+    """Bars up to as_of inclusive; future bars never leak into a
+    snapshot labelled as_of. Non-date list fields slice in step."""
+    if not bars or not as_of or not bars.get("dates"):
+        return bars
+    dates = bars["dates"]
+    n = 0
+    while n < len(dates) and dates[n] <= as_of:
+        n += 1
+    if n == len(dates):
+        return bars
+    return {k: (v[:n] if isinstance(v, list) and len(v) == len(dates)
+                else v)
+            for k, v in bars.items()}
+
+
+def session_alignment(bars_map, symbols):
+    """Align mixed trading dates to one snapshot session.
+
+    as_of = modal last-bar date (ties -> latest date, so a tie
+    never labels the newer session stale). Per symbol: aligned
+    (last == as_of), stale (last < as_of: price conclusions are
+    unknown, never silently evaluated as current), future
+    (last > as_of: bars truncated to as_of, then aligned), or
+    missing (no bars). Previously only >7-calendar-day lags were
+    stale, so a 1-session lag mixed two sessions in RS, movers,
+    Minervini/CAN SLIM and pattern states under one asOf label.
+    """
+    from collections import Counter
+    lasts = {}
+    for s in symbols:
+        b = bars_map.get(s) or {}
+        dates = b.get("dates") or []
+        lasts[s] = dates[-1] if dates else None
+    counter = Counter(d for d in lasts.values() if d)
+    if counter:
+        top = max(counter.values())
+        as_of = max(d for d, c in counter.items() if c == top)
+    else:
+        as_of = None
+    out = {}
+    for s in symbols:
+        last = lasts[s]
+        if last is None or as_of is None:
+            status = "missing"
+        elif last == as_of:
+            status = "aligned"
+        elif last < as_of:
+            status = "stale"
+        else:
+            status = "future"
+        lag = None
+        if last and as_of:
+            lag = (_date.fromisoformat(as_of)
+                   - _date.fromisoformat(last)).days
+        out[s] = {"status": status, "lastBarDate": last,
+                  "asOf": as_of, "lagCalendarDays": lag}
+    return as_of, out
 
 
 def dashboard(results, index_bars, as_of, pat_counts, rk=None):
@@ -252,38 +343,105 @@ def dashboard(results, index_bars, as_of, pat_counts, rk=None):
             "quickScreener": quick}
 
 
+def _scan_error_row(symbol, name, sector, indices, rating, bars_entry,
+                    exc, alignment=None):
+    """Downstream-safe row for a symbol whose evaluation raised.
+
+    One bad symbol (corrupt bars, detector edge case) must not
+    kill the whole 518-name scan. Every rule is unknown -- never
+    a fabricated pass/fail -- and the error is carried on the row
+    (scanError) so coverage loss is visible, not silent.
+    """
+    closes = (bars_entry or {}).get("close") or []
+    dates = (bars_entry or {}).get("dates") or []
+    rules = {k: "unknown" for k in "CANSLIM"}
+    return {
+        "volumeRatio50": None,
+        "sModes": {m: {"status": "unknown"} for m in
+                   ("base_high", "pattern", "recent_breakout")},
+        "dayChangePct": None, "gapPct": None, "rangePct": None,
+        "dollarVolume": None,
+        "catalystProxy": {"recent8k": False, "latest": None,
+                          "windowDays": 30},
+        "symbol": symbol, "name": name, "sector": sector,
+        "indices": indices, "spark20": spark20(closes),
+        "finvizUrl": finviz_url(symbol),
+        "pat": {"pattern": None, "state": "error", "pivot": None,
+                "invalidation": None, "dist_pct": None,
+                "triggered_at": None, "confirmed_at": None},
+        "candle": {"signals": []},
+        "chartPat": {"primary": None, "secondary": []},
+        "patternScan": {
+            "counts_by_timeframe": {tf: {} for tf in PE.TIMEFRAMES},
+            "best_active": None},
+        "close": closes[-1] if closes else None,
+        "lastBarDate": dates[-1] if dates else None,
+        "dataStatus": (alignment or {}).get("status", "missing")
+        if (alignment or {}).get("status") != "future" else "aligned",
+        "sessionAlignment": alignment,
+        "rs": rating, "rs_exclusion": None,
+        "minervini": {"status": "unknown", "passed_count": 0,
+                      "rules": {}},
+        "can_slim": {"status": "unknown", "label": "待補證據",
+                     "group": "待補證據", "rules": rules,
+                     "rule_reasons": {k: "scan_error" for k in rules},
+                     "evidence": {}, "iFinal": False},
+        "scanError": f"{type(exc).__name__}: {exc}",
+    }
+
+
 def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
     executed_at = datetime.now(timezone.utc)
     evidence_cutoff = executed_at  # frozen at scan start (§16.7)
     snap = D.fetch_universe(offline=offline)
-    constituents = snap["constituents"][:limit] if limit else snap["constituents"]
+    all_constituents = snap["constituents"]
+    constituents = all_constituents[:limit] if limit else all_constituents
     symbols = [c["symbol"] for c in constituents]
     names = {c["symbol"]: c["name"] for c in constituents}
     sectors = {c["symbol"]: c.get("sector") for c in constituents}
     memberships = {c["symbol"]: c.get("indices", ["SPX"]) for c in constituents}
+    # Full-universe denominator: a --limit scan is partial and must
+    # be labelled as such everywhere a publish/coverage guard reads
+    # it (RS publish gate, release publish, panel reseed).
+    universe_size = max(len(all_constituents), snap.get("count") or 0)
+    is_partial = len(constituents) < universe_size
 
     bars_map = D.fetch_all_bars(symbols + ["^GSPC"], offline=offline, workers=workers)
     bench = bars_map.pop("^GSPC", None)
-    market_ok = R.market_proxy(bench["close"]) if bench else None
-    # asOf = modal last-bar date across constituents (benchmark feed can lag
-    # a session behind constituents, e.g. Yahoo ^GSPC on 2026-12-16)
-    from collections import Counter
-    _lasts = Counter(b["dates"][-1] for b in bars_map.values() if b["dates"])
-    as_of = _lasts.most_common(1)[0][0] if _lasts else (
-        bench["dates"][-1] if bench and bench["dates"] else None)
+    # Session alignment: one asOf session; stale rows are unknown,
+    # future rows are truncated to asOf (see session_alignment).
+    as_of, alignment = session_alignment(bars_map, symbols)
+    if as_of is None and bench and bench.get("dates"):
+        as_of = bench["dates"][-1]
+        _, alignment = session_alignment(bars_map, symbols)
+        for info in alignment.values():
+            info["asOf"] = as_of
+    effective_bars = {}
+    for s in symbols:
+        b = bars_map.get(s)
+        if b and alignment[s]["status"] == "future":
+            b = _truncate_bars(b, as_of)
+        if b:
+            effective_bars[s] = b
+    aligned_bars = {s: effective_bars[s] for s in symbols
+                    if alignment[s]["status"] in ("aligned", "future")
+                    and s in effective_bars}
+    stale = {s for s in symbols
+             if alignment[s]["status"] in ("stale", "missing")}
+    # Benchmark aligned to the same session: truncated if ahead,
+    # unknown (never a stale pass/fail) if it lags asOf.
+    bench_eff = _truncate_bars(bench, as_of) if bench else None
+    bench_dates = (bench_eff or {}).get("dates") or []
+    bench_date = bench_dates[-1] if bench_dates else None
+    bench_status = ("aligned" if bench_date == as_of and as_of
+                    else "stale" if bench_date else "missing")
+    market_ok = (R.market_proxy(bench_eff["close"])
+                 if bench_status == "aligned" and bench_eff else None)
 
-    # stale: last bar > 7 calendar days before benchmark last bar
-    stale = set()
-    if as_of:
-        from datetime import date
-        ref = date.fromisoformat(as_of)
-        for s, b in bars_map.items():
-            if not b["dates"] or (ref - date.fromisoformat(b["dates"][-1])).days > 7:
-                stale.add(s)
-
-    closes_map = {s: b["close"] for s, b in bars_map.items()}
-    liq_map = {s: _liquidity(b) for s, b in bars_map.items()}
-    rs = R.muse_rs(symbols, closes_map, liq_map, stale)
+    closes_map = {s: b["close"] for s, b in effective_bars.items()}
+    liq_map = {s: _liquidity(b) for s, b in effective_bars.items()}
+    rs = R.muse_rs(symbols, closes_map, liq_map, stale,
+                   universe_size=universe_size)
     ratings = rs["ratings"]
 
     ticker_cik = D.fetch_ticker_cik(offline=offline)
@@ -297,91 +455,153 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
 
     results = []
     for s in symbols:
-        b = bars_map.get(s)
-        bars = {"open": b.get("open") or b["close"], "close": b["close"], "high": b["high"], "low": b["low"],
-                "volume": b["volume"]} if b else {"open": [], "close": [], "high": [], "low": [], "volume": []}
-        rating = ratings.get(s, {}).get("rating")
-        mv = R.minervini(bars, rating)
-        c_growth, c_reason, c_ev = eps_growth_c(eps_map.get(s, []), evidence_cutoff)
-        a_res, a_reason, a_ev = annual_a(eps_map.get(s, []), evidence_cutoff)
-        is_nh = R.new_high(bars)
-        cs = R.can_slim(c_eps_growth=c_growth, c_reason=c_reason,
-                        a_result=a_res, a_reason=a_reason,
-                        is_new_high=is_nh, catalyst=None,
-                        s_rule=R.base_high(bars), rs_rating=rating,
-                        market_ok=market_ok)
-        trend_ok = all(mv["rules"][k]["status"] == "pass" for k in
-                       ("price_above_150_200", "price_above_50", "above_52w_low"))
-        df = pd.DataFrame(bars)  # built once per symbol, shared read-only
-        pat = P.evaluate_pattern(df, trend_ok)
-        chart_pat = P.evaluate_chart_patterns(df, trend_ok)
-        pattern_scan = PE.compact_pattern_scan(PE.evaluate_timeframes(
-            b or {}, trend_ok, daily_chart=chart_pat, daily_pat=pat))
-        _lv = P.chart_levels(df)
-        _levels = [pat.get("pivot"), pat.get("invalidation")]
-        for _cp in ([chart_pat["primary"]] if chart_pat["primary"] else []) + chart_pat["secondary"]:
-            _levels += [_cp.get("pivot"), _cp.get("invalidation")]
-        for _z in _lv["zones"]:
-            _levels += [_z["low"], _z["high"]]
-        candle = CD.evaluate_candles(df, key_levels=_levels)
-        dates = b["dates"] if b else []
-        pat_out = {k: v for k, v in pat.items()
-                   if k not in ("triggered_idx", "confirmed_idx")}
-        pat_out["triggered_at"] = (dates[pat["triggered_idx"]]
-            if pat["triggered_idx"] is not None and pat["triggered_idx"] < len(dates) else None)
-        pat_out["confirmed_at"] = (dates[pat["confirmed_idx"]]
-            if pat["confirmed_idx"] is not None and pat["confirmed_idx"] < len(dates) else None)
-        sm = s_modes(bars, pat, cs["rules"]["S"])
-        cat = catalyst_proxy(filings8k_map.get(s, []), as_of)
-        results.append({
-            "volumeRatio50": volume_ratio50(bars), "sModes": sm, **mover_fields(bars),
-            "catalystProxy": cat,
-            "symbol": s, "name": names.get(s), "sector": sectors.get(s),
-            "indices": memberships.get(s, []),
-            "spark20": spark20(bars["close"]),
-            "finvizUrl": finviz_url(s), "pat": pat_out,
-            "candle": candle, "chartPat": chart_pat,
-            "patternScan": pattern_scan,
-            "close": bars["close"][-1] if bars["close"] else None,
-            "lastBarDate": b["dates"][-1] if b and b["dates"] else None,
-            "rs": ratings.get(s), "rs_exclusion": rs["exclusions"].get(s),
-            "minervini": {"status": mv["status"], "passed_count": mv["passed_count"],
-                          "rules": {k: v["status"] for k, v in mv["rules"].items()}},
-            "can_slim": {"status": cs["status"], "label": cs["label"], "group": cs["group"],
-                         "rules": {k: v["status"] for k, v in cs["rules"].items()},
-                         "rule_reasons": {k: v["reason"] for k, v in cs["rules"].items() if v["reason"]},
-                         "evidence": {"C": c_ev, "A": a_ev,
-                                      "S": cs["rules"]["S"]["observed"],
-                                      "N": {"newHigh": is_nh, "catalystProxy8k": cat},
-                                      "I": {"status": "unknown",
-                                            "reason": "i.public_13f_broadening.v1 enforced (pinned per release; Karlos-directed 2026-12-22, promotion gate unmet)"}}},
-        })
+        try:
+            b = effective_bars.get(s)
+            bars = {"open": b.get("open") or b["close"], "close": b["close"], "high": b["high"], "low": b["low"],
+                    "volume": b["volume"]} if b else {"open": [], "close": [], "high": [], "low": [], "volume": []}
+            rating = ratings.get(s, {}).get("rating")
+            mv = R.minervini(bars, rating)
+            c_growth, c_reason, c_ev = eps_growth_c(eps_map.get(s, []), evidence_cutoff)
+            a_res, a_reason, a_ev = annual_a(eps_map.get(s, []), evidence_cutoff)
+            is_nh = R.new_high(bars)
+            cs = R.can_slim(c_eps_growth=c_growth, c_reason=c_reason,
+                            a_result=a_res, a_reason=a_reason,
+                            is_new_high=is_nh, catalyst=None,
+                            s_rule=R.base_high(bars), rs_rating=rating,
+                            market_ok=market_ok)
+            trend_ok = all(mv["rules"][k]["status"] == "pass" for k in
+                           ("price_above_150_200", "price_above_50", "above_52w_low"))
+            df = pd.DataFrame(bars)  # built once per symbol, shared read-only
+            pat = P.evaluate_pattern(df, trend_ok)
+            chart_pat = P.evaluate_chart_patterns(df, trend_ok)
+            pattern_scan = PE.compact_pattern_scan(PE.evaluate_timeframes(
+                b or {}, trend_ok, daily_chart=chart_pat, daily_pat=pat))
+            _lv = P.chart_levels(df)
+            _levels = [pat.get("pivot"), pat.get("invalidation")]
+            for _cp in ([chart_pat["primary"]] if chart_pat["primary"] else []) + chart_pat["secondary"]:
+                _levels += [_cp.get("pivot"), _cp.get("invalidation")]
+            for _z in _lv["zones"]:
+                _levels += [_z["low"], _z["high"]]
+            candle = CD.evaluate_candles(df, key_levels=_levels)
+            dates = b["dates"] if b else []
+            pat_out = {k: v for k, v in pat.items()
+                       if k not in ("triggered_idx", "confirmed_idx")}
+            pat_out["triggered_at"] = (dates[pat["triggered_idx"]]
+                if pat["triggered_idx"] is not None and pat["triggered_idx"] < len(dates) else None)
+            pat_out["confirmed_at"] = (dates[pat["confirmed_idx"]]
+                if pat["confirmed_idx"] is not None and pat["confirmed_idx"] < len(dates) else None)
+            sm = s_modes(bars, pat, cs["rules"]["S"])
+            cat = catalyst_proxy(filings8k_map.get(s, []), as_of)
+            align = alignment[s]
+            data_status = ("aligned" if align["status"] in
+                           ("aligned", "future") else align["status"])
+            if data_status != "aligned":
+                # Stale/missing session: price-derived conclusions
+                # are unknown, labelled stale_session -- never
+                # evaluated as if the last bar were the asOf bar.
+                # Fundamentals (C/A) and market (M) keep their own
+                # evidence; the row close/lastBarDate stay visible.
+                reason = f"stale_session:{align['lastBarDate']}!={as_of}"
+                mv = {"status": "unknown", "passed_count": 0,
+                      "rules": {k: R.rule("unknown", reason=reason)
+                                for k in mv["rules"]}}
+                cs_rules = {k: v["status"]
+                            for k, v in cs["rules"].items()}
+                cs_reasons = {k: v["reason"]
+                              for k, v in cs["rules"].items()
+                              if v["reason"]}
+                for k in ("N", "S", "L"):
+                    cs_rules[k] = "unknown"
+                    cs_reasons[k] = reason
+                cs = {**cs, **R.relabel_can_slim(cs_rules),
+                      "_rules": cs_rules, "_reasons": cs_reasons}
+                sm = {m: {"status": "unknown", "reason": reason}
+                      for m in sm}
+                pat_out = {**pat_out, "state": "unknown",
+                           "status": "unknown",
+                           "label": "stale_session",
+                           "raw_state": pat_out.get("state")}
+                def _stale_pat(x):
+                    return ({**x, "status": "unknown",
+                             "raw_status": x.get("status")}
+                            if x else x)
+                chart_pat = {**chart_pat, "status": "unknown",
+                             "primary": _stale_pat(
+                                 chart_pat.get("primary")),
+                             "secondary": [_stale_pat(x) for x in
+                                           chart_pat.get(
+                                               "secondary", [])]}
+                pattern_scan = {
+                    "counts_by_timeframe": {
+                        tf: {} for tf in PE.TIMEFRAMES},
+                    "best_active": None}
+            else:
+                cs = {**cs,
+                      "_rules": {k: v["status"]
+                                 for k, v in cs["rules"].items()},
+                      "_reasons": {k: v["reason"]
+                                   for k, v in cs["rules"].items()
+                                   if v["reason"]}}
+            results.append({
+                "volumeRatio50": volume_ratio50(bars), "sModes": sm, **mover_fields(bars),
+                "catalystProxy": cat,
+                "symbol": s, "name": names.get(s), "sector": sectors.get(s),
+                "indices": memberships.get(s, []),
+                "spark20": spark20(bars["close"]),
+                "finvizUrl": finviz_url(s), "pat": pat_out,
+                "candle": candle, "chartPat": chart_pat,
+                "patternScan": pattern_scan,
+                "close": bars["close"][-1] if bars["close"] else None,
+                "lastBarDate": b["dates"][-1] if b and b["dates"] else None,
+                "dataStatus": data_status,
+                "sessionAlignment": align,
+                "rs": ratings.get(s), "rs_exclusion": rs["exclusions"].get(s),
+                "minervini": {"status": mv["status"], "passed_count": mv["passed_count"],
+                              "rules": {k: v["status"] for k, v in mv["rules"].items()}},
+                "can_slim": {"status": cs["status"], "label": cs["label"], "group": cs["group"],
+                             "rules": cs["_rules"],
+                             "rule_reasons": cs["_reasons"],
+                             "iFinal": False,
+                             "evidence": {"C": c_ev, "A": a_ev,
+                                          "S": cs["rules"]["S"]["observed"],
+                                          "N": {"newHigh": is_nh, "catalystProxy8k": cat},
+                                          "I": {"status": "unknown",
+                                                "reason": "i.public_13f_broadening.v1 enforced (pinned per release; Karlos-directed 2026-12-22, promotion gate unmet)"}}},
+            })
 
-    fully = sum(1 for r in results
-                if all(v != "unknown" for v in r["can_slim"]["rules"].values()))
-    phase_complete = sum(1 for r in results
-                         if all(r["can_slim"]["rules"][k] in ("pass", "fail")
-                                for k in r["can_slim"]["rules"] if k != "I"))
-    unknown_counts = {k: sum(1 for r in results if r["can_slim"]["rules"][k] == "unknown")
-                      for k in "CANSLIM"}
+        except Exception as exc:  # per-symbol guard
+            log.warning("scan symbol %s failed (%s: %s); "
+                        "unknown row emitted", s,
+                        type(exc).__name__, exc)
+            results.append(_scan_error_row(
+                s, names.get(s), sectors.get(s),
+                memberships.get(s, []), ratings.get(s),
+                effective_bars.get(s), exc,
+                alignment=alignment[s]))
+    aligned_results = [r for r in results
+                       if r.get("dataStatus") == "aligned"]
+    _cc = R.can_slim_counts(results)
+    fully = _cc["evaluable"]
+    phase_complete = _cc["phaseEvaluable"]
+    unknown_counts = _cc["unknownCounts"]
     pat_counts = {
-        "vcpCandidates": sum(1 for r in results if r["pat"]["pattern"] == "VCP"
+        "vcpCandidates": sum(1 for r in aligned_results if r["pat"]["pattern"] == "VCP"
                              and r["pat"]["state"] in ("candidate", "confirmed", "weak_breakout")),
-        "cupHandleCandidates": sum(1 for r in results if r["pat"]["pattern"] == "CUP_HANDLE"
+        "cupHandleCandidates": sum(1 for r in aligned_results if r["pat"]["pattern"] == "CUP_HANDLE"
                              and r["pat"]["state"] in ("candidate", "confirmed", "weak_breakout")),
-        "breakoutConfirmed": sum(1 for r in results if r["pat"]["state"] == "confirmed"),
-        "breakoutWeak": sum(1 for r in results if r["pat"]["state"] == "weak_breakout"),
-        "patternInsufficientData": sum(1 for r in results if r["pat"]["state"] == "insufficient_data"),
-        "patternSimilarNotUptrend": sum(1 for r in results if r["pat"]["state"] == "similar_not_uptrend"),
-        "patternNoSetup": sum(1 for r in results if r["pat"]["state"] == "no_setup"),
+        "breakoutConfirmed": sum(1 for r in aligned_results if r["pat"]["state"] == "confirmed"),
+        "breakoutWeak": sum(1 for r in aligned_results if r["pat"]["state"] == "weak_breakout"),
+        "patternInsufficientData": sum(1 for r in aligned_results if r["pat"]["state"] == "insufficient_data"),
+        "patternSimilarNotUptrend": sum(1 for r in aligned_results if r["pat"]["state"] == "similar_not_uptrend"),
+        "patternNoSetup": sum(1 for r in aligned_results if r["pat"]["state"] == "no_setup"),
     }
     candle_counts = {}
-    for r in results:
+    for r in aligned_results:
         for sig in r["candle"]["signals"]:
             k = f"{sig['key']}:{sig['direction']}"
             candle_counts[k] = candle_counts.get(k, 0) + 1
     chart_counts = {}
-    for r in results:
+    for r in aligned_results:
         pats = ([r["chartPat"]["primary"]] if r["chartPat"]["primary"] else []) \
             + r["chartPat"]["secondary"]
         for x in pats:
@@ -393,18 +613,22 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                          "rules": R.RULE_VERSIONS})
     _sent_inputs = SENT_FETCH.fetch_sentiment_inputs(offline=offline)
     _cnn = _sent_inputs["cnn"]
-    _extras = {t: D.fetch_bars(t, offline=offline, refresh=not offline)
+    _extras = {t: _truncate_bars(
+                   D.fetch_bars(t, offline=offline, refresh=not offline),
+                   as_of)
                for t in ("HYG", "IEF", "TLT")}
+    vix = _truncate_bars(vix, as_of)
     _replica = SENT_REPLICA.muse_proxy_v4(
-        bars_map, bench, vix, _extras, _cnn, fred=_sent_inputs["fred"])
+        aligned_bars, bench_eff, vix, _extras, _cnn,
+        fred=_sent_inputs["fred"])
     _replica["role"] = "fallback/on-request (CNN is primary default)"
     _primary = SENT_REPLICA.select_primary(_cnn, _replica)
-    _rk = rankings(results)
+    _rk = rankings(aligned_results)
     _index_bars = {"^GSPC": bench, "^VIX": vix}
     for _sym in ("^IXIC", "^DJI", "DX-Y.NYB"):
         _index_bars[_sym] = D.fetch_bars(_sym, offline=offline,
                                          refresh=not offline)
-    _dash = dashboard(results, _index_bars, as_of, pat_counts, rk=_rk)
+    _dash = dashboard(aligned_results, _index_bars, as_of, pat_counts, rk=_rk)
     report = {
         "asOf": as_of, "executedAt": executed_at.isoformat(),
         "evidenceCutoffAt": evidence_cutoff.isoformat(),
@@ -413,8 +637,29 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                          "chartPatterns": P.CHART_PATTERN_VERSION,
                          "patternEngine": PE.PATTERN_ENGINE_VERSION},
         "universe": "S&P 500 ∪ NASDAQ-100 ∪ Dow Jones Industrial Average (union, deduped by symbol)",
+        "scanScope": {"limit": limit,
+                      "scannedCount": len(constituents),
+                      "universeCount": universe_size,
+                      "isPartial": is_partial},
+        "sessionAlignment": {
+            "asOf": as_of,
+            "aligned": sum(1 for i in alignment.values()
+                           if i["status"] == "aligned"),
+            "futureTruncated": sum(1 for i in alignment.values()
+                                   if i["status"] == "future"),
+            "stale": sum(1 for i in alignment.values()
+                         if i["status"] == "stale"),
+            "missing": sum(1 for i in alignment.values()
+                           if i["status"] == "missing"),
+            "staleSymbols": sorted(
+                s for s, i in alignment.items()
+                if i["status"] in ("stale", "missing"))},
+        "canSlimFinal": False,
         "universeDetail": {"indexCounts": snap.get("indexCounts"),
-                           "unionCount": snap.get("count"),
+                           "unionCount": universe_size,
+                           "scannedCount": len(constituents),
+                           "isPartial": is_partial,
+                           "scanLimit": limit,
                            "overlap": snap.get("overlap"),
                            "newVsSpx": snap.get("newVsSpx"),
                            "sources": snap.get("sources"),
@@ -428,10 +673,13 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                                                     for v in (snap.get("sources") or {}).values())},
         "counts": {**rs["counts"], "fullyEvaluated": fully,
                    "phaseEvaluableCompleteCount": phase_complete,
-                   "barsFetched": len(bars_map), "staleSeries": len(stale), **pat_counts},
+                   "barsFetched": len(bars_map), "staleSeries": len(stale),
+                   "alignedSeries": len(aligned_results), **pat_counts},
         "rs": {"status": rs["status"], "coverage_T": rs["coverage_T"],
                "coverage_U": rs["coverage_U"]},
         "marketProxy": {"benchmark": "^GSPC", "closeAboveSma50AboveSma200": market_ok,
+                        "benchmarkDate": bench_date,
+                        "status": bench_status,
                         "label": "本地代理，非 IBD 市場確認"},
         "unknownCounts": unknown_counts,
         "enrichment": {
@@ -444,20 +692,20 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
                       "cnnFearGreed": _cnn,
                       "replica": _replica,
                       "inputBundle": _sent_inputs["bundle"],
-                      "breadth": SENT_REPLICA.breadth(bars_map),
+                      "breadth": SENT_REPLICA.breadth(aligned_bars),
                       "museProxy": SENT_REPLICA.muse_proxy_v3(
-                          bars_map, bench, vix, _extras, _cnn,
+                          aligned_bars, bench_eff, vix, _extras, _cnn,
                           fred=_sent_inputs["fred"]),
                       "museProxyV2Legacy": SENT_REPLICA.muse_proxy_v2(
-                          bars_map, bench, vix, _extras, _cnn),
+                          aligned_bars, bench_eff, vix, _extras, _cnn),
                       "museProxyLegacy": SENT_REPLICA.muse_proxy(
-                          bench["close"] if bench else None,
-                          SENT_REPLICA.breadth(bars_map),
+                          bench_eff["close"] if bench_eff else None,
+                          SENT_REPLICA.breadth(aligned_bars),
                           vix["close"] if vix else None),
                       "vix": {"close": vix["close"][-1] if vix and vix["close"] else None,
                               "date": vix["dates"][-1] if vix and vix["dates"] else None,
                               "source": "Yahoo ^VIX"}},
-        "rankings": _rk, "movers": movers(results),
+        "rankings": _rk, "movers": movers(aligned_results),
         "dashboard": _dash, "indices": _dash["indices"],
         "sectorHeatmap": _dash["sectorHeatmap"],
         "quickScreener": _dash["quickScreener"],
@@ -467,24 +715,25 @@ def run_scan(limit=None, offline=False, workers=8, chart_dir=None):
         "catalystProxyCount": sum(1 for r in results if r["catalystProxy"]["recent8k"]),
         "volumeRatio50Coverage": sum(1 for r in results if r["volumeRatio50"] is not None),
         "candleCounts": candle_counts,
-        "candleSignalNames": sum(1 for r in results if r["candle"]["signals"]),
+        "candleSignalNames": sum(1 for r in aligned_results if r["candle"]["signals"]),
         "chartPatternCounts": chart_counts,
-        "chartPatternPrimary": sum(1 for r in results if r["chartPat"]["primary"]),
+        "chartPatternPrimary": sum(1 for r in aligned_results if r["chartPat"]["primary"]),
         "patternScanCounts": {
             tf: {k: sum(r["patternScan"]["counts_by_timeframe"][tf].get(k, 0)
-                        for r in results)
-                 for k in sorted({k for r in results for k in
+                        for r in aligned_results)
+                 for k in sorted({k for r in aligned_results for k in
                                   r["patternScan"]["counts_by_timeframe"][tf]})}
             for tf in PE.TIMEFRAMES},
         "patternScanStocksWithBestActive": sum(
-            1 for r in results if r["patternScan"]["best_active"]),
+            1 for r in aligned_results if r["patternScan"]["best_active"]),
         "patternScanIntraday": {"1H": "unavailable_no_source",
                                 "4H": "unavailable_no_source"},
         "results": results,
     }
-    report["patternEvents"] = EV.upsert_events(results, bars_map, as_of)
+    report["patternEvents"] = EV.upsert_events(
+        aligned_results, aligned_bars, as_of)
     if chart_dir:
-        report["charts"] = export_charts(results, bars_map, chart_dir)
+        report["charts"] = export_charts(results, effective_bars, chart_dir)
     return report
 
 
@@ -506,6 +755,9 @@ def export_charts(results, bars_map, chart_dir):
                     int(b["volume"][i]) if b["volume"][i] is not None else None]
                    for i in range(max(0, len(b["dates"]) - 120), len(b["dates"]))]
         payload = {"symbol": r["symbol"], "bars": bars120,
+                   # trendline bar indices are in full-series coordinates;
+                   # panel reseed rebases by this offset (scripts/panel-reseed.py)
+                   "windowStartIdx": max(0, len(b["dates"]) - 120),
                    "atr14": lv["atr14"], "pivot": r["pat"]["pivot"],
                    "invalidation": r["pat"]["invalidation"],
                    "sr_zones": lv["zones"], "trendlines": lv["lines"],
@@ -537,6 +789,9 @@ def render_markdown(rep: dict) -> str:
         f"- {(rep.get('universeDetail') or {}).get('rsMethodologyNote')}",
         f"- 市場代理 M: SPX close>SMA50>SMA200 = {rep['marketProxy']['closeAboveSma50AboveSma200']}（本地代理，非 IBD 市場確認）",
         f"- Muse RS: {rep['rs']['status']}，覆蓋 |R|/|T| = {rep['rs']['coverage_T']:.1%}，|R|/|U| = {rep['rs']['coverage_U']:.1%}",
+        f"- 掃描範圍: {(rep.get('scanScope') or {}).get('scannedCount')}/{(rep.get('scanScope') or {}).get('universeCount')}"
+        f"{'（partial/limited，唔可 publish release）' if (rep.get('scanScope') or {}).get('isPartial') else ''}"
+        f"；session alignment: {rep.get('sessionAlignment')}",
         "",
         "## 覆蓋分母",
         "",
@@ -544,7 +799,7 @@ def render_markdown(rep: dict) -> str:
         "|---|---|---|---|---|---|",
         f"| {c['universeSize']} | {c['rsCoverageDenominator']} | {c['rsEligible']} | {c['fullyEvaluated']} | {c['phaseEvaluableCompleteCount']} | {c['barsFetched']} |",
         "",
-        f"CAN SLIM 各項 unknown 數: {rep['unknownCounts']}（I 在 Phase 1 全為 unknown，故無「完整通過」）",
+        f"CAN SLIM 各項 unknown 數: {rep['unknownCounts']}（canSlimFinal={rep.get('canSlimFinal')}；未 pin I 前 status/group 為 provisional）",
         f"Enrichment: sector {rep.get('enrichment', {}).get('sectorCoverage')}/{len(res)}，"
         f"spark20（20 點）{rep.get('enrichment', {}).get('spark20Coverage')}/{len(res)}，"
         f"Finviz 連結 {rep.get('enrichment', {}).get('finvizUrlCoverage')}/{len(res)}（外部連結，無抓取）",

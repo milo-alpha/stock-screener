@@ -1,0 +1,11 @@
+{
+  "name": "@hatch/space-sdk",
+  "version": "0.0.0-ci-stub",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" },
+    "./client": { "types": "./client.d.ts", "default": "./client.js" },
+    "./build": { "types": "./build.d.ts", "default": "./build.js" }
+  }
+}

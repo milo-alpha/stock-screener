@@ -13,7 +13,7 @@ MAX_BYTES=5242880 # 5 MiB
 git diff --cached --name-only -z --diff-filter=ACMR |
 while IFS= read -r -d '' path; do
     case "$path" in
-        data/*|outputs/*|panel/app.db|panel/node_modules/*|panel/server/src/*-data.json|panel/server/src/charts.json|panel/server/src/weekly-charts.json)
+        data/*|outputs/*|panel/app.db|panel/node_modules/*|panel/.bun-cache/*|panel/*/.generated/*|panel/server/.generated/*|panel/audits/*|panel/.harness/*|panel/.space-build*/*|panel/server/src/*-data.json|panel/server/src/charts.json|panel/server/src/weekly-charts.json)
             echo "pre-commit: refusing to commit '$path' — data/ and outputs/ are gitignored runtime/generated state, never commit them." >&2
             exit 1
             ;;

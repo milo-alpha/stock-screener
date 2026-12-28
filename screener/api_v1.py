@@ -33,7 +33,9 @@ from .fundamentals_xbrl import FundamentalsStore
 from .providers.cnn_fear_greed import FearGreedService
 from .providers.yahoo_holders import HoldersService
 from .storage.envelopes import coverage, make_envelope
-from .storage.releases import ReleaseStore, ReleaseValidationError
+from .storage.releases import (ReleaseStore,
+                               ReleaseValidationError,
+                               valid_release_id)
 from .storage.securities import SecurityRegistry
 
 API_VERSION = "muse.api.v1"
@@ -86,8 +88,15 @@ class ApiV1:
             return self._current(headers)
         if path.startswith("/v1/screener/releases/") and \
                 path.endswith("/rows"):
-            release_id = path.split("/")[4]
-            return self._rows(release_id, query, headers)
+            parts = path.split("/")
+            # Exact shape only: extra/empty segments (incl. ".."
+            # traversal) are a 404, never silently truncated to
+            # parts[4] as before.
+            if len(parts) != 6 or not valid_release_id(parts[4]):
+                return 404, headers, self._error(
+                    "release_not_retained", parts[4] if len(parts) > 4
+                    else path)
+            return self._rows(parts[4], query, headers)
         if path == "/v1/market":
             return 200, headers, self._market()
         if path.startswith("/v1/securities/") and \

@@ -146,3 +146,40 @@ export function patternScan(q: PatternScanQuery): {
   );
   return { unavailable: false, totalSignals, counts, stocks };
 }
+
+/** Slim per-stock pattern entries for the main screener's unified
+ *  pattern conditions (Phase 6): every daily/weekly/monthly instance,
+ *  grouped same-instance evaluation client-side. nameZh is derivable
+ *  from PATTERN_CATALOG, so it is not repeated per entry. RR null +
+ *  rrReason stays unknown, never zero. */
+export interface PatternEntrySlim {
+  pattern: string;
+  direction: "bullish" | "bearish" | "neutral";
+  status5: PatternStatus5;
+  quality: number;
+  timeframe: string;
+  rr: number | null;
+  rrReason: string | null;
+  distPct: number | null;
+}
+
+export function patternEntriesFor(symbol: string): PatternEntrySlim[] {
+  const row = ROWS[symbol];
+  if (!row) return [];
+  const out: PatternEntrySlim[] = [];
+  for (const tf of ["daily", "weekly", "monthly"] as const) {
+    for (const p of row.timeframes[tf]) {
+      out.push({
+        pattern: p.pattern,
+        direction: p.direction,
+        status5: p.status5,
+        quality: p.quality,
+        timeframe: p.timeframe,
+        rr: p.rr,
+        rrReason: p.rrReason,
+        distPct: p.distPct,
+      });
+    }
+  }
+  return out;
+}

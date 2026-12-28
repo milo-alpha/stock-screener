@@ -12,15 +12,27 @@ type FundamentalsPanel,
 type InsiderSummary,
 } from "./edgar-tools-thin";
 import { sec13fFor, MARKET_WIDE_13F, I_SHADOW_SUMMARY } from "./sec13f";
+import {
+  mergeMovers,
+  parseCnnPayload,
+  type LiveMoversPayload,
+} from "./live-parse";
 import { ownershipFor, OWNERSHIP_META } from "./ownership";
 import { challengerFor, CHALLENGER_META } from "./i-challenger";
 import { DIAGNOSTIC_SUMMARY } from "./diagnostic-summary";
 import {
   PATTERN_SCAN_META,
+  patternEntriesFor,
   patternScan,
   patternSummaryFor,
   stockPatterns,
 } from "./pattern-scan";
+import {
+  normalizeCanSlimEvidence,
+  summarizeCanSlim,
+  type RuleOutcome,
+} from "./canslim";
+import { SCAN_CHANGES } from "./changes";
 import releaseData from "./release-data.json";
 import {
   ownershipDistributionReport,
@@ -41,6 +53,10 @@ import {
 // to the earlier S&P 500-only snapshot. Screener data does not refresh
 // live; only CNN sentiment + market indices refresh manually.
 const ruleStatus = z.enum(["pass", "fail", "unknown"]);
+// CAN SLIM letters/status can be not_applicable (engine aggregate
+// removes NA first; zero remaining -> NA). Minervini/S modes stay
+// three-state.
+const canSlimStatus = z.enum(["pass", "fail", "unknown", "not_applicable"]);
 const indexMembership = z.array(z.enum(["SPX", "NDX", "DJI"]));
 
 const epsPoint = z.object({
@@ -259,9 +275,12 @@ const stockSchema = z.object({
     rules: z.record(z.string(), ruleStatus),
   }),
   canSlim: z.object({
-    status: ruleStatus,
+    status: canSlimStatus,
     group: z.string(),
-    rules: z.record(z.string(), ruleStatus),
+    // Recomputed with enforced I (engine can_slim_label semantics);
+    // never the stale scan-time label.
+    label: z.string(),
+    rules: z.record(z.string(), canSlimStatus),
     reasons: z.record(z.string(), z.string()),
     evidence: z.object({
       C: z.object({ current: epsPoint, prior: epsPoint }).nullable(),
@@ -277,8 +296,8 @@ const stockSchema = z.object({
       S: z
         .object({
           pivot: z.number().nullable(),
-          bt: z.boolean(),
-          bt1: z.boolean(),
+          bt: z.boolean().nullable(),
+          bt1: z.boolean().nullable(),
           volumeRatio: z.number().nullable(),
         })
         .nullable(),
@@ -309,7 +328,8 @@ const stockSchema = z.object({
   // SEC 13F QoQ comparable-panel manager count (primary institutional
   // evidence) plus I v1 ENFORCED outcome (i.public_13f_broadening.v1:
   // H1>=20 and gain>=max(5,ceil(5% H0)), cohort 98.13%>=95%; ledger
-  // 92/423/3/0, current pool 91/422/5). This outcome IS the official
+  // counts = I_SHADOW_SUMMARY, current pool = I_CURRENT_POOL below).
+  // This outcome IS the official
   // CAN SLIM I (rules.I overridden in SCAN_WITH_STRUCTURE; unknown
   // never coerced). Enforced 2026-12-22 by operator decision;
   // promotion gate UNMET (1/2 quarter pairs, 0/2 scheduled
@@ -355,13 +375,30 @@ const stockSchema = z.object({
   }),
   // Pattern Scan RR summary (daily/weekly/monthly engine, asOf
   // 2026-12-21): bestActive = active pattern with known RR ranked
-  // status -> quality -> RR (493/518 stocks); bestRr = max-RR active
+  // status -> quality -> RR (495/518 stocks); bestRr = max-RR active
   // pattern separately. Both null + unknownReason for 25 stocks with
   // no active pattern carrying a known RR — unknown, never zero.
   patternScan: z.object({
     bestActive: patternEntrySchema.nullable(),
     bestRr: patternEntrySchema.nullable(),
     unknownReason: z.string().nullable(),
+    // Phase 6: every daily/weekly/monthly instance (slim) for the
+    // main screener's unified grouped pattern conditions. rr null +
+    // rrReason is unknown, never zero.
+    entries: z.array(
+      z.object({
+        pattern: z.string(),
+        direction: z.enum(["bullish", "bearish", "neutral"]),
+        status5: z.enum([
+          "forming", "just_breakout", "confirmed", "extended", "expired",
+        ]),
+        quality: z.number(),
+        timeframe: z.string(),
+        rr: z.number().nullable(),
+        rrReason: z.string().nullable(),
+        distPct: z.number().nullable(),
+      }),
+    ),
   }),
 });
 
@@ -439,10 +476,12 @@ const scanResponse = z.object({
         score: z.number(),
         rating: z.string(),
         timestamp: z.string(),
-        previousClose: z.number(),
-        previous1Week: z.number(),
-        previous1Month: z.number(),
-        previous1Year: z.number(),
+        // Nullable: unknown stays unknown, never backfilled with the
+        // current score (see live-parse.ts).
+        previousClose: z.number().nullable(),
+        previous1Week: z.number().nullable(),
+        previous1Month: z.number().nullable(),
+        previous1Year: z.number().nullable(),
         source: z.string(),
         history90: z.array(z.object({ date: z.string(), score: z.number() })),
       }),
@@ -633,6 +672,62 @@ const scanResponse = z.object({
         promoted: z.boolean(),
       }),
     }),
+    // Phase 5: what changed since the previous scan (embedded
+    // changes-data.json; descriptive transitions, see changes.ts).
+    changes: z.object({
+      version: z.string(),
+      prevAsOf: z.string(),
+      currAsOf: z.string(),
+      note: z.string(),
+      summary: z.object({
+        universePrev: z.number(),
+        universeCurr: z.number(),
+        minervini8Prev: z.number(),
+        minervini8Curr: z.number(),
+        patActivePrev: z.number(),
+        patActiveCurr: z.number(),
+        chartPrimaryCandidatePrev: z.number(),
+        chartPrimaryCandidateCurr: z.number(),
+        chartPrimaryConfirmedPrev: z.number(),
+        chartPrimaryConfirmedCurr: z.number(),
+        candleNamesPrev: z.number().nullable(),
+        candleNamesCurr: z.number().nullable(),
+      }),
+      universeAdded: z.array(z.string()),
+      universeRemoved: z.array(z.string()),
+      minervini8Entered: z.array(z.string()),
+      minervini8Left: z.array(z.string()),
+      patActiveEntered: z.array(z.string()),
+      patActiveLeft: z.array(z.string()),
+      patTransitions: z.array(
+        z.object({
+          symbol: z.string(),
+          from: z.array(z.string().nullable()),
+          to: z.array(z.string().nullable()),
+        }),
+      ),
+      chartTransitions: z.array(
+        z.object({
+          symbol: z.string(),
+          from: z.array(z.string()).nullable(),
+          to: z.array(z.string()).nullable(),
+        }),
+      ),
+      canSlimTransitions: z.record(
+        z.string(),
+        z.array(
+          z.object({ symbol: z.string(), from: z.string(), to: z.string() }),
+        ),
+      ),
+      rsMovers: z.array(
+        z.object({
+          symbol: z.string(),
+          from: z.number(),
+          to: z.number(),
+          delta: z.number(),
+        }),
+      ),
+    }),
     quickScreener: z.object({
       minervini8of8: z.number(),
       canSlimEvaluableCompletePass: z.number(),
@@ -647,7 +742,15 @@ const scanResponse = z.object({
   results: z.array(stockSchema),
 });
 
-const watchlistResponse = z.object({ symbols: z.array(z.string()) });
+// entries carries addedAt (watchlist.created_at) so the UI can show
+// honest added-since changes. Removals are not recorded: an events
+// table needs a builder migration (documented in the watch tab).
+const watchlistResponse = z.object({
+  symbols: z.array(z.string()),
+  entries: z.array(
+    z.object({ symbol: z.string(), addedAt: z.string() }),
+  ),
+});
 
 const compareStatus = z.enum(["unchecked", "match", "mismatch"]);
 const compareResponse = z.object({
@@ -926,10 +1029,12 @@ const SCAN_WITH_STRUCTURE = (() => {
   // rules.I="unknown" (reason i_v1_not_promoted_shadow) from the
   // shadow era. Override it here with the I v1 outcome so every
   // consumer (strip, group/status, screener can_I, CSV, pass counts)
-  // sees the official enforced I. not_applicable (none in this pool)
-  // maps to unknown, never coerced. Status/group recomputed over all
-  // seven letters: any fail => fail/不符合; else any unknown =>
-  // unknown/待補證據; else pass/完整通過.
+  // sees the official enforced I. not_applicable stays
+  // not_applicable (never coerced to unknown): status/group/label
+  // recompute with engine aggregate semantics (canslim.ts) — NA is
+  // removed first, zero remaining -> NA, unknown never removed.
+  // Evidence is rename-normalized (pivotHT/BT/BT1 -> pivot/bt/bt1,
+  // dropped null keys -> explicit nulls).
   const results = data.results.map((row) => {
     const symbol = String(row["symbol"] ?? "");
     const close = typeof row["close"] === "number" ? row["close"] : 0;
@@ -943,35 +1048,51 @@ const SCAN_WITH_STRUCTURE = (() => {
       chartPat?.primary?.pattern === "CHANNEL" ||
       (chartPat?.secondary ?? []).some((p) => p.pattern === "CHANNEL");
     const sec13f = sec13fFor(symbol);
-    const iOutcome =
-      sec13f.iShadow.outcome === "not_applicable"
-        ? "unknown"
-        : sec13f.iShadow.outcome;
+    const iOutcome: RuleOutcome = sec13f.iShadow.outcome;
     const rawCanSlim = (row["canSlim"] ?? {}) as {
       rules?: Record<string, string>;
       reasons?: Record<string, string>;
+      evidence?: unknown;
       [k: string]: unknown;
     };
-    const rules: Record<string, string> = { ...(rawCanSlim.rules ?? {}) };
+    const rules: Record<string, RuleOutcome> = {};
+    for (const k of ["C", "A", "N", "S", "L", "I", "M"]) {
+      const v = rawCanSlim.rules?.[k];
+      rules[k] =
+        v === "pass" || v === "fail" || v === "not_applicable"
+          ? v
+          : "unknown";
+    }
     rules["I"] = iOutcome;
     const reasons: Record<string, string> = { ...(rawCanSlim.reasons ?? {}) };
     if (iOutcome === "pass") delete reasons["I"];
     else reasons["I"] = sec13f.iShadow.reason ?? "broadening_below_threshold";
-    const letters = ["C", "A", "N", "S", "L", "I", "M"].map(
-      (k) => rules[k] ?? "unknown",
-    );
-    const status = letters.includes("fail")
-      ? "fail"
-      : letters.includes("unknown")
-        ? "unknown"
-        : "pass";
-    const group =
-      status === "pass" ? "完整通過" : status === "fail" ? "不符合" : "待補證據";
+    const { status, group, label } = summarizeCanSlim(rules);
     return {
       ...row,
-      canSlim: { ...rawCanSlim, status, group, rules, reasons },
+      // Embedded pat.contractions is null for non-VCP rows; schema
+      // (and every consumer) expects an array. Normalize, never crash.
+      pat: {
+        ...((row["pat"] ?? {}) as Record<string, unknown>),
+        contractions: Array.isArray(
+          (row["pat"] as Record<string, unknown> | undefined)?.["contractions"],
+        )
+          ? (row["pat"] as Record<string, unknown>)["contractions"]
+          : [],
+      },
+      canSlim: {
+        status,
+        group,
+        label,
+        rules,
+        reasons,
+        evidence: normalizeCanSlimEvidence(rawCanSlim.evidence),
+      },
       structure: computeStructure(charts[symbol], close, hasChannel),
-      patternScan: patternSummaryFor(symbol),
+      patternScan: {
+        ...patternSummaryFor(symbol),
+        entries: patternEntriesFor(symbol),
+      },
       sec13f,
       securityId: releaseStocks[symbol]?.securityId ?? "unknown",
       pinned: {
@@ -1028,9 +1149,22 @@ const SCAN_WITH_STRUCTURE = (() => {
         form4Unknown: releaseData.summary.form4_insider_buying_90d.unknown,
       },
       institutional: { ...MARKET_WIDE_13F, iShadow: I_SHADOW_SUMMARY },
+      changes: SCAN_CHANGES,
     } as Record<string, unknown>,
     results,
   };
+})();
+
+// Current-pool I v1 counts, derived from the same per-stock outcomes
+// the scan payload carries (ledger counts are I_SHADOW_SUMMARY in
+// sec13f.ts). Single source for every description/label that quotes
+// them — do not repeat the literals.
+const I_CURRENT_POOL = (() => {
+  const counts = { pass: 0, fail: 0, unknown: 0, not_applicable: 0 };
+  for (const r of SCAN_WITH_STRUCTURE.results) {
+    counts[r.sec13f.iShadow.outcome] += 1;
+  }
+  return counts;
 })();
 
 // ---- Manual live refresh: CNN Fear & Greed + indices only ----
@@ -1041,10 +1175,10 @@ const liveCnn = z.object({
   score: z.number(),
   rating: z.string(),
   timestamp: z.string(),
-  previousClose: z.number(),
-  previous1Week: z.number(),
-  previous1Month: z.number(),
-  previous1Year: z.number(),
+  previousClose: z.number().nullable(),
+  previous1Week: z.number().nullable(),
+  previous1Month: z.number().nullable(),
+  previous1Year: z.number().nullable(),
   history90: z.array(z.object({ date: z.string(), score: z.number() })),
   fetchedAt: z.string(),
 });
@@ -1079,6 +1213,16 @@ const liveMovers = z.object({
   losers: z.array(liveMoverRow),
   volume: z.array(liveMoverRow),
   fetchedAt: z.string(),
+  // Per-list success time so a partial refresh never lends a fresh
+  // timestamp to a retained list; null = never fetched. Optional for
+  // rows stored before this field existed.
+  fetchedAtByList: z
+    .object({
+      gainers: z.string().nullable(),
+      losers: z.string().nullable(),
+      volume: z.string().nullable(),
+    })
+    .optional(),
   source: z.string(),
 });
 // Market volatility indices (v2.1): Cboe official daily history for
@@ -1152,36 +1296,9 @@ async function fetchCnn(): Promise<LiveCnn> {
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`CNN HTTP ${res.status}`);
-  const body = (await res.json()) as {
-    fear_and_greed?: Record<string, unknown>;
-    fear_and_greed_historical?: { data?: { x?: unknown; y?: unknown }[] };
-  };
-  const fg = body.fear_and_greed ?? {};
-  const score = num(fg["score"]);
-  const timestamp = typeof fg["timestamp"] === "string" ? fg["timestamp"] : "";
-  if (score === null || !timestamp) throw new Error("CNN 回應缺少 score/timestamp");
-  const byDate = new Map<string, number>();
-  for (const p of body.fear_and_greed_historical?.data ?? []) {
-    const x = num(p.x);
-    const y = num(p.y);
-    if (x === null || y === null) continue;
-    byDate.set(new Date(x).toISOString().slice(0, 10), round2(y));
-  }
-  const history90 = [...byDate.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .slice(-90)
-    .map(([date, s]) => ({ date, score: s }));
-  return {
-    score: round2(score),
-    rating: typeof fg["rating"] === "string" ? fg["rating"] : "",
-    timestamp,
-    previousClose: round2(num(fg["previous_close"]) ?? score),
-    previous1Week: round2(num(fg["previous_1_week"]) ?? score),
-    previous1Month: round2(num(fg["previous_1_month"]) ?? score),
-    previous1Year: round2(num(fg["previous_1_year"]) ?? score),
-    history90,
-    fetchedAt: new Date().toISOString(),
-  };
+  // parseCnnPayload keeps missing previous_* fields null (unknown);
+  // they are never backfilled with the current score.
+  return parseCnnPayload(await res.json(), new Date().toISOString());
 }
 
 const INDEX_DEFS = [
@@ -1921,7 +2038,7 @@ const ownershipResponse = z.object({
   // I challenger shadow + audit sibling (run iv2chal-a1bb48b0ef2fddc1):
   // dated pair results for the expandable 13F detail only. Shadow/audit
   // only — never gates CAN SLIM I (official I stays enforced I v1,
-  // ledger 92/423/3), no row badge/preset/CSV/live-count effect.
+  // ledger = I_SHADOW_SUMMARY), no row badge/preset/CSV/live-count effect.
   challenger: z.object({
     meta: z.object({
       runId: z.string(),
@@ -1945,12 +2062,14 @@ const ownershipResponse = z.object({
         fail: z.number(),
         unknown: z.number(),
         total: z.number(),
+        reconciles: z.boolean(),
       }),
       frozenV2Ledger: z.object({
         pass: z.number(),
         fail: z.number(),
         unknown: z.number(),
         total: z.number(),
+        reconciles: z.boolean(),
       }),
       audit: z.object({
         onePairTotal: z.number(),
@@ -2142,13 +2261,21 @@ type HoldersDistributionResponse = z.infer<typeof holdersDistributionResponse>;
 
 const KNOWN_SYMBOLS = new Set(scanData.results.map((r) => r.symbol));
 
-async function listSymbols(ctx: Ctx): Promise<string[]> {
+async function listSymbols(
+  ctx: Ctx,
+): Promise<z.infer<typeof watchlistResponse>> {
   const rows = await ctx
     .db<typeof schema>()
     .select()
     .from(schema.watchlist)
     .orderBy(asc(schema.watchlist.createdAt), asc(schema.watchlist.symbol));
-  return rows.map((r) => r.symbol);
+  return {
+    symbols: rows.map((r) => r.symbol),
+    entries: rows.map((r) => ({
+      symbol: r.symbol,
+      addedAt: r.createdAt.toISOString(),
+    })),
+  };
 }
 
 async function listCompare(
@@ -2163,7 +2290,7 @@ async function listCompare(
 export const Actions = {
   getScan: defineAction({
     description:
-      "Returns the embedded scan snapshot (asOf 2026-12-21, 518 stocks: union of S&P 500, NASDAQ-100 and Dow Jones constituents with per-stock index membership; RS ranked within the union pool, Minervini, CAN SLIM, VCP/cup patterns, candlestick signals, chart patterns, S modes, volume ratio, 8-K flag, plus a self-computed descriptive structure summary per stock: Horizontal S/R nearest zones, TL trendlines, Multiple Top/Bottom pilot, Channel direction; plus SEC 13F QoQ comparable-panel manager count per stock as primary institutional evidence, 2026Q2->Q3, institutional ledger coverage 517/518 with I v1 ENFORCED ledger pass 92/fail 423/unknown 3, current pool 91/422/5 (ANT/MDLN joined the scan pool 2026-12-22 and are 13F-unknown per stock); the I v1 outcome IS the official CAN SLIM I in rules.I/group/status, unknown never coerced; enforced 2026-12-22 by operator decision with promotion gate UNMET (1/2 quarter pairs, 0/2 scheduled candidates), not a gate pass) plus per-stock Pattern Scan RR summary (bestActive/bestRr with entry/stop/target, descriptive level arithmetic not advice, quality is geometric fit not probability; 493/518 have a best active, 25 unknown with reason) plus sentiment (CNN Fear & Greed primary, replica v4 fallback, VIX, breadth) and rankings.",
+      `Returns the embedded scan snapshot (asOf 2026-12-21, 518 stocks: union of S&P 500, NASDAQ-100 and Dow Jones constituents with per-stock index membership; RS ranked within the union pool, Minervini, CAN SLIM, VCP/cup patterns, candlestick signals, chart patterns, S modes, volume ratio, 8-K flag, plus a self-computed descriptive structure summary per stock: Horizontal S/R nearest zones, TL trendlines, Multiple Top/Bottom pilot, Channel direction; plus SEC 13F QoQ comparable-panel manager count per stock as primary institutional evidence, 2026Q2->Q3, institutional ledger coverage 517/518 with I v1 ENFORCED ledger pass ${I_SHADOW_SUMMARY.pass}/fail ${I_SHADOW_SUMMARY.fail}/unknown ${I_SHADOW_SUMMARY.unknown}, current pool ${I_CURRENT_POOL.pass}/${I_CURRENT_POOL.fail}/${I_CURRENT_POOL.unknown} (ANT/MDLN joined the scan pool 2026-12-22 and are 13F-unknown per stock); the I v1 outcome IS the official CAN SLIM I in rules.I/group/status, unknown never coerced; enforced 2026-12-22 by operator decision with promotion gate UNMET (1/2 quarter pairs, 0/2 scheduled candidates), not a gate pass) plus per-stock Pattern Scan RR summary (bestActive/bestRr with entry/stop/target, descriptive level arithmetic not advice, quality is geometric fit not probability; 495/518 have a best active, 23 unknown with reason) plus sentiment (CNN Fear & Greed primary, replica v4 fallback, VIX, breadth) and rankings.`,
     request: z.object({}),
     response: scanResponse,
     async handler(): Promise<z.infer<typeof scanResponse>> {
@@ -2256,36 +2383,33 @@ export const Actions = {
               (i): i is LiveIndex => Boolean(i),
             )
           : null;
-      // Movers: each list keeps its previous rows if its fetch failed.
-      const prevMovers = previous?.movers ?? null;
-      const moverLists: Record<string, LiveMoverRow[]> = {
-        gainers: prevMovers?.gainers ?? [],
-        losers: prevMovers?.losers ?? [],
-        volume: prevMovers?.volume ?? [],
-      };
-      let moversUpdated = 0;
+      // Movers: each list keeps its previous rows AND its previous
+      // fetchedAt if its fetch failed (mergeMovers); only lists that
+      // actually refreshed get the new timestamp.
+      const prevMovers = (previous?.movers ?? null) as
+        | LiveMoversPayload
+        | null;
+      const freshMovers: Record<
+        "gainers" | "losers" | "volume",
+        LiveMoverRow[] | null
+      > = { gainers: null, losers: null, volume: null };
       moverResults.forEach((r, i) => {
         const def = MOVER_DEFS[i];
         if (!def) return;
         if (r.status === "fulfilled") {
-          moverLists[def.key] = r.value;
-          moversUpdated += 1;
+          freshMovers[def.key] = r.value;
         } else {
           errors.push(
             `${def.label}刷新失敗，已保留舊值（${String(r.reason)}）`,
           );
         }
       });
-      const movers: LiveMovers | null =
-        moversUpdated > 0
-          ? {
-              gainers: moverLists["gainers"] ?? [],
-              losers: moverLists["losers"] ?? [],
-              volume: moverLists["volume"] ?? [],
-              fetchedAt: new Date().toISOString(),
-              source: "Yahoo Finance predefined screener",
-            }
-          : prevMovers;
+      const { movers, updated: moversUpdated } = mergeMovers(
+        prevMovers,
+        freshMovers,
+        new Date().toISOString(),
+        "Yahoo Finance predefined screener",
+      );
       const volResult = volSettled[0];
       let volatility = prevVolatility;
       if (volResult?.status === "fulfilled") {
@@ -2481,7 +2605,7 @@ export const Actions = {
 
   getPatternScan: defineAction({
     description:
-      "Returns Pattern Scan grid counts per pattern type (37 tiles incl. zero-hit cup-handle and island-reversal detectors, kept discoverable) for one timeframe (daily/weekly/monthly from daily bars, incomplete final period excluded; 1H/4H return unavailable_no_source with zero counts — no intraday source connected, nothing fabricated), filtered by status (all/forming/just_breakout/confirmed/extended/expired) and minimum geometric-fit quality (0-100 fit, NOT a win probability); when a pattern is given, also returns its matching stocks with trigger/stop/target/entry and descriptive RR (level arithmetic, not advice; RR unknown carries a reason). Engine muse.pattern_engine.v1 asOf 2026-12-21, 518 stocks, detectors unvalidated, counts are overlapping signal counts.",
+      "Returns Pattern Scan grid counts per pattern type (65 tiles incl. zero-hit cup-handle, island-reversal, horn-bottom, BARR-top and complex head-and-shoulders detectors, kept discoverable; Phase A pennant/diamond/horns, Phase B harmonics ABCD/Gartley/Bat/Butterfly/Crab, Phase C Wolfe/BARR/scallop/broadening subtypes/complex) for one timeframe (daily/weekly/monthly from daily bars, incomplete final period excluded; 1H/4H return unavailable_no_source with zero counts — no intraday source connected, nothing fabricated), filtered by status (all/forming/just_breakout/confirmed/extended/expired) and minimum geometric-fit quality (0-100 fit, NOT a win probability); when a pattern is given, also returns its matching stocks with trigger/stop/target/entry and descriptive RR (level arithmetic, not advice; RR unknown carries a reason). Engine muse.pattern_engine.v1 / muse.chart_patterns.v4 asOf 2026-12-21, 518 stocks, detectors unvalidated, counts are overlapping signal counts.",
     request: z.object({
       timeframe: z.enum(["daily", "weekly", "monthly", "1H", "4H"]),
       status: z.enum(["all", "forming", "just_breakout", "confirmed", "extended", "expired"]),
@@ -2547,7 +2671,7 @@ export const Actions = {
 
   getHoldersDistribution: defineAction({
     description:
-      "Returns the SEC 13F primary ownership distribution computed server-side from the embedded pinned ownership run (own-12393db3d59fd599, period 2026-09-30, cutoff 2026-11-30), replacing the old Yahoo-cache sample: coverage known 514/518 (99.2%), unknown 4 no-CUSIP (ANT/MDLN/SYY/VYLR) labelled unknown never zero; median/quartiles/range for holder count (n=514), strict institutional % with XBRL denominator within 7 days (eligible n=246, 20 rows over 100% flagged as denominator/reporting mismatch and excluded from stats and normal buckets, never clamped, shown only in a separate flagged bucket), separate labelled 8-30 day approximate institutional % (eligible n=16, 2 over-100% excluded the same way; 252 known rows have no usable denominator), top-10 % of reported shares (n=514, not of outstanding), effective holders and HHI; strict-% and holder-count buckets. Yahoo holders are scheduler-only fallback in the per-symbol detail plus a demoted collapsed diagnostic summarising existing cache rows only (cached count/coverage, report-date range, last retrieval, over-100% count shown as received unclipped inside that diagnostic only, labelled stale fallback; never canonical, never in any median or I, never in screener/export defaults); reading it fetches nothing and enqueues no scheduler job. Diagnostic only: no stock is marked I pass from this report (official I is the enforced I v1 SEC 13F outcome) and no composite score is computed. Also returns a diagnosticSummary sibling (做 1 + 2, shadow/diagnostic only): conflict audit checkpoint batch audit30-880cff087cbc — 30-case blinded batch from the frozen 120 frame labelled by two blinded AGENT reviewers, not human adjudication, checkpoint not validation; agreement raw/kappa 1.00, comparable 21/insufficient 9, material 5/minor 12/no-contradiction 4; weighted to frame precision 0.345 (tp 10/fp 19), recall 1.00 (fn 0); decision revise_and_reshadow. And prospectus mandate pilot — 10 series (5 suspected index + 5 suspected active), prospectus language only, two signoffs each; supported 9/10 (5 index, 4 active, 1 unclassified New Perspective Fund with no explicit mandate language), gate >=8/10 PASSED; no manager mandate inferred, no pool-wide label applied. Plus prospectus batch 2 expansion — next 40 series (12 suspected index, pool exhausted 12/17 vs 20 quota, + 28 suspected active), queue frozen before reading; FINAL supportedFinal 26/40 (suspected index 10/12, suspected active 16/28; dispositions 9 supported_index / 17 supported_active / 14 unclassified), two independent signoff reviewers agreed 40/40 so labelled final, not pre-signoff; no aggregate gate, no manager mandate inferred. None changes I v1 (ledger 92/423/3), any badge/preset/export or live count.",
+      `Returns the SEC 13F primary ownership distribution computed server-side from the embedded pinned ownership run (own-12393db3d59fd599, period 2026-09-30, cutoff 2026-11-30), replacing the old Yahoo-cache sample: coverage known 514/518 (99.2%), unknown 4 no-CUSIP (ANT/MDLN/SYY/VYLR) labelled unknown never zero; median/quartiles/range for holder count (n=514), strict institutional % with XBRL denominator within 7 days (eligible n=246, 20 rows over 100% flagged as denominator/reporting mismatch and excluded from stats and normal buckets, never clamped, shown only in a separate flagged bucket), separate labelled 8-30 day approximate institutional % (eligible n=16, 2 over-100% excluded the same way; 252 known rows have no usable denominator), top-10 % of reported shares (n=514, not of outstanding), effective holders and HHI; strict-% and holder-count buckets. Yahoo holders are scheduler-only fallback in the per-symbol detail plus a demoted collapsed diagnostic summarising existing cache rows only (cached count/coverage, report-date range, last retrieval, over-100% count shown as received unclipped inside that diagnostic only, labelled stale fallback; never canonical, never in any median or I, never in screener/export defaults); reading it fetches nothing and enqueues no scheduler job. Diagnostic only: no stock is marked I pass from this report (official I is the enforced I v1 SEC 13F outcome) and no composite score is computed. Also returns a diagnosticSummary sibling (做 1 + 2, shadow/diagnostic only): conflict audit checkpoint batch audit30-880cff087cbc — 30-case blinded batch from the frozen 120 frame labelled by two blinded AGENT reviewers, not human adjudication, checkpoint not validation; agreement raw/kappa 1.00, comparable 21/insufficient 9, material 5/minor 12/no-contradiction 4; weighted to frame precision 0.345 (tp 10/fp 19), recall 1.00 (fn 0); decision revise_and_reshadow. And prospectus mandate pilot — 10 series (5 suspected index + 5 suspected active), prospectus language only, two signoffs each; supported 9/10 (5 index, 4 active, 1 unclassified New Perspective Fund with no explicit mandate language), gate >=8/10 PASSED; no manager mandate inferred, no pool-wide label applied. Plus prospectus batch 2 expansion — next 40 series (12 suspected index, pool exhausted 12/17 vs 20 quota, + 28 suspected active), queue frozen before reading; FINAL supportedFinal 26/40 (suspected index 10/12, suspected active 16/28; dispositions 9 supported_index / 17 supported_active / 14 unclassified), two independent signoff reviewers agreed 40/40 so labelled final, not pre-signoff; no aggregate gate, no manager mandate inferred. None changes I v1 (ledger ${I_SHADOW_SUMMARY.pass}/${I_SHADOW_SUMMARY.fail}/${I_SHADOW_SUMMARY.unknown}), any badge/preset/export or live count.`,
     request: z.object({}),
     response: holdersDistributionResponse,
     async handler(ctx): Promise<HoldersDistributionResponse> {
@@ -2586,7 +2710,7 @@ export const Actions = {
 
   getOwnership: defineAction({
     description:
-      "Returns the embedded ownership diagnostic (ownership_profile.v2, engine run own-12393db3d59fd599, R1-R8 commit 34ced43, SEC 13F period 2026-09-30 vs 2026-06-30, cutoff 2026-11-30) for one symbol: concentration (holder count, top1/5/10 % of reported shares, HHI, effective holders, top-10 holders with broad-book badge), QoQ cohort flow (new/adding/trimming/exit/unchanged + legacy conflict flag with evidence), 4-quarter holder-count trend with direction score, institutional % against an XBRL shares-outstanding denominator with provenance (strict ≤7d for 246 tickers, separate labelled 8-30d approximate % for +16, unknown with reason + nearest-fact note otherwise; >100% flagged, never clamped), mandate-context buckets (all mandate_unknown — R1 series-manager crosswalk exact_name 6 / holdings_containment_candidate 7 / unmapped 1,235 of 1,248 registrants, mandate evidence generated 0, no label fabricated; broad-book badge is never passive), N-PORT fund lens (series count, index_tracking vs unclassified buckets, top series; non-additive with 13F, never sum the lenses), Form 4 insider cluster30d shadow signal with purchases/sales, DEF 14A directors+officers group ownership full-universe dispositions (parsed 321 / unknown 179 / no_proxy_found 18; 320 parsed among the 514 ownership-known tickers), SC 13D/G latest 5%+ beneficial-ownership filings as a separate lens never summed with 13F (known 496, percent-of-class parsed 354; reporting person / percent unknown when not parsed), and quality finding v2 material-conflict flag with reasons (20 material vs 498 legacy). ANT/MDLN/SYY/VYLR are unknown (no CUSIP/FIGI mapping). Diagnostic only: never gates CAN SLIM I, whose official outcome is the enforced I v1 in the scan payload. Also returns a challenger sibling (I challenger shadow + audit, engine run iv2chal-a1bb48b0ef2fddc1) for the expandable 13F detail only: candidate i.broadening_latest_prior_positive.v2c (latest pair 2026-06-30->2026-09-30 full v1 broadening AND prior pair 2026-03-31->2026-06-30 gain>0; latest slice pass 67/fail 446/unknown 5) and frozen v2 i.broadening_persistence.v2 (full broadening both pairs; pass 40/fail 473/unknown 5), per-symbol dated pair holder counts/gain vs required gain/prior gain sign/outcomes+reasons, capped sensitivity {0,1,2,3,5}% outcomes (pool pass 67/60/53/50/40 monotonic, diagnostic-only, no cherry-pick), audit counts (one-pair 170 = 117 prior-pass/latest-fail + 53 latest-pass/prior-fail; v1-pass->v2-fail 52 = 25 prior negative + 27 positive below hurdle, challenger admits 27 rejects 25). Shadow/audit only: never gates I (official I remains enforced I v1 unchanged, ledger 92/423/3), no row badge, preset condition, CSV/export or live CAN SLIM count effect; single aggregate cutoff 2026-11-30, not PIT evaluation pairs; unknown never coerced (ANT/MDLN not in shadow universe).",
+      `Returns the embedded ownership diagnostic (ownership_profile.v2, engine run own-12393db3d59fd599, R1-R8 commit 34ced43, SEC 13F period 2026-09-30 vs 2026-06-30, cutoff 2026-11-30) for one symbol: concentration (holder count, top1/5/10 % of reported shares, HHI, effective holders, top-10 holders with broad-book badge), QoQ cohort flow (new/adding/trimming/exit/unchanged + legacy conflict flag with evidence), 4-quarter holder-count trend with direction score, institutional % against an XBRL shares-outstanding denominator with provenance (strict ≤7d for 246 tickers, separate labelled 8-30d approximate % for +16, unknown with reason + nearest-fact note otherwise; >100% flagged, never clamped), mandate-context buckets (all mandate_unknown — R1 series-manager crosswalk exact_name 6 / holdings_containment_candidate 7 / unmapped 1,235 of 1,248 registrants, mandate evidence generated 0, no label fabricated; broad-book badge is never passive), N-PORT fund lens (series count, index_tracking vs unclassified buckets, top series; non-additive with 13F, never sum the lenses), Form 4 insider cluster30d shadow signal with purchases/sales, DEF 14A directors+officers group ownership full-universe dispositions (parsed 321 / unknown 179 / no_proxy_found 18; 320 parsed among the 514 ownership-known tickers), SC 13D/G latest 5%+ beneficial-ownership filings as a separate lens never summed with 13F (known 496, percent-of-class parsed 354; reporting person / percent unknown when not parsed), and quality finding v2 material-conflict flag with reasons (20 material vs 498 legacy). ANT/MDLN/SYY/VYLR are unknown (no CUSIP/FIGI mapping). Diagnostic only: never gates CAN SLIM I, whose official outcome is the enforced I v1 in the scan payload. Also returns a challenger sibling (I challenger shadow + audit, engine run iv2chal-a1bb48b0ef2fddc1) for the expandable 13F detail only: candidate i.broadening_latest_prior_positive.v2c (latest pair 2026-06-30->2026-09-30 full v1 broadening AND prior pair 2026-03-31->2026-06-30 gain>0; latest slice pass 67/fail 446/unknown 5) and frozen v2 i.broadening_persistence.v2 (full broadening both pairs; pass 40/fail 473/unknown 5), per-symbol dated pair holder counts/gain vs required gain/prior gain sign/outcomes+reasons, capped sensitivity {0,1,2,3,5}% outcomes (pool pass 67/60/53/50/40 monotonic, diagnostic-only, no cherry-pick), audit counts (one-pair 170 = 117 prior-pass/latest-fail + 53 latest-pass/prior-fail; v1-pass->v2-fail 52 = 25 prior negative + 27 positive below hurdle, challenger admits 27 rejects 25). Shadow/audit only: never gates I (official I remains enforced I v1 unchanged, ledger ${I_SHADOW_SUMMARY.pass}/${I_SHADOW_SUMMARY.fail}/${I_SHADOW_SUMMARY.unknown}), no row badge, preset condition, CSV/export or live CAN SLIM count effect; single aggregate cutoff 2026-11-30, not PIT evaluation pairs; unknown never coerced (ANT/MDLN not in shadow universe).`,
     request: z.object({ symbol: z.string().trim().min(1).max(12) }),
     response: ownershipResponse,
     async handler(_ctx, args): Promise<OwnershipResponse> {
@@ -2608,7 +2732,7 @@ export const Actions = {
     request: z.object({}),
     response: watchlistResponse,
     async handler(ctx): Promise<z.infer<typeof watchlistResponse>> {
-      return { symbols: await listSymbols(ctx) };
+      return listSymbols(ctx);
     },
   }),
 
@@ -2637,7 +2761,7 @@ export const Actions = {
           .where(eq(schema.watchlist.symbol, symbol));
       }
       ctx.invalidateQueries();
-      return { symbols: await listSymbols(ctx) };
+      return listSymbols(ctx);
     },
   }),
   listFinvizCompare: defineAction({

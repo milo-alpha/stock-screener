@@ -54,13 +54,19 @@ def rs_raw_from_closes(closes) -> float | None:
 
 
 def muse_rs(universe, closes_map, liquidity_map=None, stale_set=None,
-            min_publish=100, min_coverage=0.80, liquidity_gate=10_000_000):
+            min_publish=100, min_coverage=0.80, liquidity_gate=10_000_000,
+            universe_size=None):
     """U/T/R per FSD §2 v3.3.1.
-    universe: list of tickers (U). closes_map: ticker -> list of closes (oldest..newest).
+    universe: list of tickers scanned (U). closes_map: ticker -> closes.
     liquidity_map: ticker -> 20d avg dollar volume or None (unknown).
     stale_set: tickers whose last bar is stale (stay in T, not R).
     Proven illiquid or proven <253 closes -> excluded from T.
     Liquidity unknown -> stays in T, not in R.
+    universe_size: full universe denominator when `universe` is a
+    limited/partial scan. The publish guard then also requires
+    |R|/universe_size >= min_coverage -- a --limit scan must not
+    publish ratings ranked in a truncated pool as if they were
+    ranked in the full universe (coverage_T alone would pass).
     """
     liquidity_map = liquidity_map or {}
     stale_set = stale_set or set()
@@ -84,11 +90,19 @@ def muse_rs(universe, closes_map, liquidity_map=None, stale_set=None,
         if raw is None:
             exclusions[t] = "invalid_prices"; continue
         R[t] = raw
-    counts = {"universeSize": len(U), "rsCoverageDenominator": len(T), "rsEligible": len(R)}
+    full = max(int(universe_size or 0), len(U))
+    counts = {"universeSize": full, "scannedSize": len(U),
+              "rsCoverageDenominator": len(T), "rsEligible": len(R)}
     coverage = len(R) / len(T) if T else 0.0
-    if len(R) < min_publish or coverage < min_coverage:
+    coverage_u = len(R) / full if full else 0.0
+    # Full scan: T-denominator gate only (proven illiquid/short
+    # history legitimately leaves T). Partial scan: the missing
+    # names are not proven anything, so they stay in the guard
+    # denominator via coverage_U.
+    if len(R) < min_publish or coverage < min_coverage \
+            or (full > len(U) and coverage_u < min_coverage):
         return {"status": "insufficient_coverage", "ratings": {}, "counts": counts,
-                "coverage_T": coverage, "coverage_U": len(R) / len(U) if U else 0.0,
+                "coverage_T": coverage, "coverage_U": coverage_u,
                 "exclusions": exclusions}
     # average-rank percentile (ascending)
     items = sorted(R.items(), key=lambda kv: kv[1])
@@ -107,7 +121,7 @@ def muse_rs(universe, closes_map, liquidity_map=None, stale_set=None,
                             "rating": floor(1 + 98 * pct + 0.5)}
         i = j + 1
     return {"status": "ok", "ratings": ratings, "counts": counts,
-            "coverage_T": coverage, "coverage_U": len(R) / len(U) if U else 0.0,
+            "coverage_T": coverage, "coverage_U": coverage_u,
             "exclusions": exclusions}
 
 
@@ -254,7 +268,28 @@ def can_slim_label(rules: dict) -> str:
         return "不符合"
     if all(v["status"] == PASS for v in enabled.values()):
         return "可評估項全通過；I 待補"
-    return "待補證據：" + "、".join(unknown_keys)
+    return "待補證據：" + "、".join(unknown_keys) if unknown_keys \
+        else "待補證據"
+
+
+CAN_SLIM_LETTERS = tuple("CANSLIM")
+
+
+def normalize_can_slim_statuses(statuses: dict) -> dict:
+    """Canonical {letter: status} for all seven letters.
+
+    Missing/invalid letters are unknown, never silently dropped:
+    dropping a missing I would let six passes aggregate to a
+    complete pass. not_applicable is preserved (aggregate removes
+    it); consumers must NOT coerce it to unknown -- that was the
+    engine/TS parity divergence pinned by the golden vectors in
+    tests/fixtures/can_slim_golden.json.
+    """
+    out = {}
+    for k in CAN_SLIM_LETTERS:
+        v = (statuses or {}).get(k)
+        out[k] = v if v in (PASS, FAIL, UNKNOWN, NA) else UNKNOWN
+    return out
 
 
 def relabel_can_slim(statuses: dict) -> dict:
@@ -262,11 +297,74 @@ def relabel_can_slim(statuses: dict) -> dict:
 
     Used when pinned I (enforced) replaces the scan-time I unknown:
     label/group must follow the enforced outcome, never lag it.
+    This is the single canonical derivation; the panel must render
+    the engine-emitted final I/status/label/group, not recompute
+    its own gate in TS.
     """
-    rules = {k: rule(v) for k, v in statuses.items()}
+    rules = {k: rule(v) for k, v in
+             normalize_can_slim_statuses(statuses).items()}
     return {"status": aggregate(rules),
             "label": can_slim_label(rules),
             "group": grouping(rules)}
+
+
+def apply_i_outcome(can_slim_row: dict, i_outcome, i_reason=None) -> dict:
+    """Emit final I/status/label/group on a scan row's can_slim dict.
+
+    Mutates and returns the row dict: rules.I, rule_reasons.I and
+    the derived status/label/group move together, and iFinal marks
+    that the derivation is final (vs the scan-time placeholder).
+    """
+    if i_outcome not in (PASS, FAIL, UNKNOWN, NA):
+        i_outcome, i_reason = UNKNOWN, i_reason or "i_outcome_invalid"
+    rules = normalize_can_slim_statuses(can_slim_row.get("rules"))
+    rules["I"] = i_outcome
+    can_slim_row["rules"] = rules
+    reasons = dict(can_slim_row.get("rule_reasons") or {})
+    if i_reason:
+        reasons["I"] = i_reason
+    else:
+        reasons.pop("I", None)
+    can_slim_row["rule_reasons"] = reasons
+    can_slim_row.update(relabel_can_slim(rules))
+    can_slim_row["iFinal"] = True
+    return can_slim_row
+
+
+def can_slim_counts(rows) -> dict:
+    """Report-level CAN SLIM counts derived from final row states.
+
+    One definition for scan, publish-finalize and golden vectors:
+    completePass = status pass (all applicable letters pass, I
+    included); evaluable = every letter conclusive (pass/fail/NA);
+    phaseEvaluable = the six non-I letters conclusive (legacy
+    pre-I-final denominator, kept labelled as such).
+    """
+    def statuses(r):
+        return normalize_can_slim_statuses(
+            (r.get("can_slim") or {}).get("rules"))
+    sts = [statuses(r) for r in rows]
+    return {
+        "completePass": sum(
+            1 for r, s in zip(rows, sts)
+            if ((r.get("can_slim") or {}).get("status")
+                or relabel_can_slim(s)["status"]) == PASS),
+        "evaluable": sum(
+            1 for s in sts
+            if all(v in (PASS, FAIL, NA) for v in s.values())),
+        "phaseEvaluable": sum(
+            1 for s in sts
+            if all(s[k] in (PASS, FAIL) for k in s if k != "I")),
+        "evaluableCompletePass": sum(
+            1 for r in rows
+            if (r.get("can_slim") or {}).get("label")
+            == "可評估項全通過；I 待補"),
+        "unknownCounts": {
+            k: sum(1 for s in sts if s[k] == UNKNOWN)
+            for k in CAN_SLIM_LETTERS},
+        "iFinal": all((r.get("can_slim") or {}).get("iFinal")
+                      for r in rows) if rows else False,
+    }
 
 
 def grouping(rules: dict) -> str:

@@ -13,7 +13,7 @@
 // gate CAN SLIM I, never appear as a screener row badge, preset
 // condition or CSV/export field, and never change the live CAN SLIM
 // count. Official I remains the enforced I v1 outcome (ledger
-// pass 92 / fail 423 / unknown 3, byte-unchanged by this feature).
+// counts in sec13f.ts I_SHADOW_SUMMARY, byte-unchanged by this feature).
 //
 // Latest slice: challenger pass 67 / fail 446 / unknown 5; frozen v2
 // pass 40 / fail 473 / unknown 5. Audit: one-pair broadening fails
@@ -75,8 +75,8 @@ export interface ChallengerMeta {
   pitLimit: string;
   pairs: [string, string][];
   v1Ledger: { pass: number; fail: number; unknown: number };
-  challengerLedger: { pass: number; fail: number; unknown: number; total: number };
-  frozenV2Ledger: { pass: number; fail: number; unknown: number; total: number };
+  challengerLedger: { pass: number; fail: number; unknown: number; total: number; reconciles: boolean };
+  frozenV2Ledger: { pass: number; fail: number; unknown: number; total: number; reconciles: boolean };
   audit: {
     onePairTotal: number;
     priorPassLatestFail: number;
@@ -128,8 +128,22 @@ export const CHALLENGER_META: ChallengerMeta = {
   pitLimit: DATA.meta.pitLimit,
   pairs: DATA.meta.pairs,
   v1Ledger: DATA.meta.v1Ledger,
-  challengerLedger: DATA.meta.challengerLedger,
-  frozenV2Ledger: DATA.meta.frozenV2Ledger,
+  // reconciles is computed, not trusted from the embed (the frozen-v2
+  // ledger omits it; challenger ledger carries it).
+  challengerLedger: {
+    ...DATA.meta.challengerLedger,
+    reconciles:
+      DATA.meta.challengerLedger.pass + DATA.meta.challengerLedger.fail +
+        DATA.meta.challengerLedger.unknown ===
+      DATA.meta.challengerLedger.total,
+  },
+  frozenV2Ledger: {
+    ...DATA.meta.frozenV2Ledger,
+    reconciles:
+      DATA.meta.frozenV2Ledger.pass + DATA.meta.frozenV2Ledger.fail +
+        DATA.meta.frozenV2Ledger.unknown ===
+      DATA.meta.frozenV2Ledger.total,
+  },
   audit: DATA.meta.audit,
   sensitivityGrid: DATA.meta.sensitivityGrid.map((g) => ({
     capPct: g.priorCapPct,

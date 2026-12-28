@@ -145,64 +145,121 @@ def _mk(pattern, direction, trigger, invalidation, target, confirm_idx,
         last_idx, close, extra=None, closes=None):
     """Assemble pattern dict + status. trigger = breakout level in
     direction (for neutral, upper boundary; lower = invalidation).
-    Current-pattern gates: confirmed/invalidated crossing must be within
-    last 10 bars (else stale -> None); candidate must be within 12% of
-    trigger (else not actionable -> None)."""
+
+    Status is a MONOTONIC state machine over closes after
+    confirm_idx (the bar the formation became knowable):
+    candidate -> confirmed (trigger crossed) -> invalidated
+    (invalidation crossed), and candidate -> invalidated directly.
+    Judging only the last close resurrected patterns: a breakout
+    that dipped through invalidation and recovered read
+    "confirmed" again, and a candidate that broke invalidation
+    and recovered read "candidate" again. Once invalidated, always
+    invalidated; once confirmed, a pullback inside the range does
+    not demote it back to candidate. Neutral patterns take the
+    direction of the FIRST boundary crossed; crossing the opposite
+    boundary afterwards invalidates instead of flipping direction.
+    Level patterns (S/R zones) keep last-close candidate/confirmed
+    semantics (trigger is the zone edge, not a breakout) but their
+    invalidation is likewise monotonic.
+    Current-pattern gates: crossing >10 bars ago is stale
+    (status5 expired); a still-candidate pattern >12% from trigger
+    is not actionable -> None."""
     trigger = float(trigger) if trigger else None
     invalidation = float(invalidation) if invalidation else None
     target = float(target) if target else None
     close = float(close)
-    dist = (close / trigger - 1) * 100 if trigger else None
+    if not trigger or not invalidation or not math.isfinite(close):
+        return None
+    extra = dict(extra or {})
+    level_pattern = bool(extra.pop("level_pattern", False))
+    dist = (close / trigger - 1) * 100
     stale_cross = False
     cross_age = None
-    if closes is not None:
-        def _cross_age(level, above):
-            for i in range(max(confirm_idx + 1, 0), len(closes)):
-                if (closes[i] > level) if above else (closes[i] < level):
-                    return last_idx - i
+    status = None
+    if closes is not None and confirm_idx is not None:
+        start = max(int(confirm_idx) + 1, 0)
+        seq = []
+        for i in range(start, len(closes)):
+            c = closes[i]
+            if c is not None and math.isfinite(float(c)):
+                seq.append((i, float(c)))
+        def first(pred):
+            for i, c in seq:
+                if pred(c):
+                    return i
             return None
         if direction == "bullish":
-            age = _cross_age(trigger, True) if close > trigger else \
-                _cross_age(invalidation, False) if close <= invalidation else None
-            cross_age = age
-            if age is not None and age > 10:
-                stale_cross = True
-            if close <= trigger and close > invalidation and abs(dist) > 12:
-                return None
+            trig_i = first(lambda c: c > trigger)
+            inv_i = first(lambda c: c <= invalidation)
+            if level_pattern:
+                if inv_i is not None:
+                    status, cross_age = "invalidated", last_idx - inv_i
+            elif inv_i is not None:
+                # invalidation before OR after the trigger: dead
+                status, cross_age = "invalidated", last_idx - inv_i
+            if status is None and not level_pattern \
+                    and trig_i is not None:
+                status, cross_age = "confirmed", last_idx - trig_i
         elif direction == "bearish":
-            age = _cross_age(trigger, False) if close < trigger else \
-                _cross_age(invalidation, True) if close >= invalidation else None
-            cross_age = age
-            if age is not None and age > 10:
-                stale_cross = True
-            if close >= trigger and close < invalidation and abs(dist) > 12:
-                return None
+            trig_i = first(lambda c: c < trigger)
+            inv_i = first(lambda c: c >= invalidation)
+            if level_pattern:
+                if inv_i is not None:
+                    status, cross_age = "invalidated", last_idx - inv_i
+            elif inv_i is not None:
+                status, cross_age = "invalidated", last_idx - inv_i
+            if status is None and not level_pattern \
+                    and trig_i is not None:
+                status, cross_age = "confirmed", last_idx - trig_i
+        else:  # neutral two-sided
+            up_i = first(lambda c: c > trigger)
+            dn_i = first(lambda c: c < invalidation)
+            if up_i is not None and (dn_i is None or up_i < dn_i):
+                direction = "bullish"
+                if dn_i is not None:
+                    status, cross_age = "invalidated", last_idx - dn_i
+                else:
+                    status, cross_age = "confirmed", last_idx - up_i
+            elif dn_i is not None:
+                direction = "bearish"
+                dist = (close / invalidation - 1) * 100
+                if target is not None:
+                    target = invalidation - (target - trigger)
+                trigger, invalidation = invalidation, trigger
+                if up_i is not None:
+                    status, cross_age = "invalidated", last_idx - up_i
+                else:
+                    status, cross_age = "confirmed", last_idx - dn_i
+        if cross_age is not None and cross_age > 10:
+            stale_cross = True
+    if status is None:
+        # No post-confirm crossing (or no closes supplied): last
+        # close decides candidate vs the boundary it sits beyond.
+        if direction == "bullish":
+            status = ("confirmed" if close > trigger else
+                      "invalidated" if close <= invalidation
+                      else "candidate")
+        elif direction == "bearish":
+            status = ("confirmed" if close < trigger else
+                      "invalidated" if close >= invalidation
+                      else "candidate")
         else:
-            if close > trigger or close < invalidation:
-                age = _cross_age(trigger, True) if close > trigger else \
-                    _cross_age(invalidation, False)
-                cross_age = age
-                if age is not None and age > 10:
-                    stale_cross = True
-            elif min(abs(dist), abs((close / invalidation - 1) * 100)) > 12:
-                return None
-    if direction == "bullish":
-        status = ("confirmed" if close > trigger else
-                  "invalidated" if close <= invalidation else "candidate")
-    elif direction == "bearish":
-        status = ("confirmed" if close < trigger else
-                  "invalidated" if close >= invalidation else "candidate")
-    else:  # neutral two-sided: breakout either side confirms, direction flips
-        if close > trigger:
-            status, direction = "confirmed", "bullish"
-        elif close < invalidation:
-            status, direction = "confirmed", "bearish"
-            dist = (close / invalidation - 1) * 100
-            if target is not None and trigger is not None:
-                target = invalidation - (target - trigger)
-            trigger, invalidation = invalidation, trigger
-        else:
-            status = "candidate"
+            if close > trigger:
+                status, direction = "confirmed", "bullish"
+            elif close < invalidation:
+                status, direction = "confirmed", "bearish"
+                dist = (close / invalidation - 1) * 100
+                if target is not None:
+                    target = invalidation - (target - trigger)
+                trigger, invalidation = invalidation, trigger
+            else:
+                status = "candidate"
+    if status == "candidate" and closes is not None:
+        near = abs(dist)
+        if direction == "neutral":
+            near = min(near, abs((close / invalidation - 1) * 100))
+        if near > 12:
+            return None
     # Target floor: measured-move targets that are non-positive, on the
     # wrong side of the trigger, or >100% away are not meaningful -> null
     # (panel shows —). Detection itself is kept.
@@ -211,14 +268,14 @@ def _mk(pattern, direction, trigger, invalidation, target, confirm_idx,
                 or (direction == "bullish" and target <= trigger) \
                 or (direction == "bearish" and target >= trigger):
             target = None
-    # Extended: confirmed but already >5% past trigger (mirrors VCP
-    # extended concept). Status stays confirmed; label flags extension.
+    # Extended: confirmed and currently >5% past trigger in the
+    # breakout direction (a pullback back inside is confirmed but
+    # not extended). Status stays confirmed; label flags extension.
     extended = bool(status == "confirmed" and dist is not None
-                    and abs(dist) > 5)
+                    and ((direction == "bullish" and dist > 5)
+                         or (direction == "bearish" and dist < -5)))
     status_label = {"confirmed": "已延伸" if extended else "已確認",
                     "candidate": "候選", "invalidated": "已失效"}[status]
-    extra = dict(extra or {})
-    level_pattern = bool(extra.pop("level_pattern", False))
     fit_error = extra.pop("fit_error", None)
     structure = extra.pop("structure", None)
     if structure is None and trigger and invalidation:

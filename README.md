@@ -9,8 +9,8 @@ RS ratings are not directly comparable with pre-phase3a S&P-500-only snapshots.
 ## Run
 
 ```bash
-cd ~/workspace/stock-screener
-python3 -m unittest discover -s tests -v   # 16 tests, fixture-driven
+cd stock-screener   # repo root (locally ~/workspace/stock-screener)
+python3 -m unittest discover -s tests -v   # fixture-driven, offline (261 tests at 2026-12-29, count grows)
 python3 -m screener scan                   # full union universe, writes report + JSON
 python3 -m screener scan --limit 20        # quick subset (RS will not publish: gate >=100)
 python3 -m screener scan --offline         # cache only, no network
@@ -568,5 +568,12 @@ byte-unchanged, ledger 92/423/3.
 Panel source lives in `panel/` (client/server/drizzle/configs); the live
 Space at `~/workspace/ts-spaces/stock-screener` is the deployment target,
 never symlinked. `scripts/panel-sync.sh check|deploy|sync-back` keeps the
-two in sync with a drift check; embedded data releases and runtime state
-(`app.db`, `node_modules`) are gitignored. See `docs/monorepo.md`.
+two in sync with a drift check (builder state - `server/.generated/`,
+`audits/`, `.harness/`, `.space-build*/`, `.bun-cache/`, `app.db`,
+`node_modules` - is never synced); embedded data releases are gitignored
+and regenerated from engine outputs by `scripts/panel-reseed.py`
+(`--check` drift report / `--write` all-or-nothing, fail-closed;
+`institutional-data.json` has no file source and is carried over, never
+fabricated). CI (`.github/workflows/ci.yml`, no secrets/data) runs the
+Python tests plus panel typecheck and data-independent panel tests
+against labelled stubs. See `docs/monorepo.md`.

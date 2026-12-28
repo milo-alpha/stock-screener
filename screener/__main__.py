@@ -1,7 +1,7 @@
 import argparse, json
 from datetime import date
 from pathlib import Path
-from .scan import run_scan, render_markdown
+from .scan import finalize_can_slim_report, run_scan, render_markdown
 from . import sentiment_fetch as SENT
 
 def main():
@@ -743,6 +743,16 @@ def main():
     json_path.write_text(json.dumps(rep, ensure_ascii=False, indent=1))
     release_id = None
     if args.publish_release:
+        # Publish guard: a limited/partial scan never becomes the
+        # current release. Refuse before any registry/pin side
+        # effects; the scan report files above remain as evidence.
+        scope = rep.get("scanScope") or {}
+        if scope.get("isPartial"):
+            raise SystemExit(
+                f"refusing to publish partial scan "
+                f"({scope.get('scannedCount')}/"
+                f"{scope.get('universeCount')} of universe); "
+                "rerun without --limit")
         from . import data as D
         from .storage import ReleaseStore, SecurityRegistry, connect
         from .storage.clock import system_clock
@@ -769,13 +779,19 @@ def main():
             rep["pinnedFeatures"] = {
                 "status": "unavailable",
                 "error": f"{type(exc).__name__}: {exc}"}
+        # Rows now carry final I/status/label/group (or an honest
+        # iFinal=False if pinning failed); report aggregates must
+        # be recomputed from those rows before publishing.
+        finalize_can_slim_report(rep)
         manifest = ReleaseStore(conn, system_clock).publish(
-            rep, expected_count=len(rep["results"]),
+            rep, expected_count=(rep.get("scanScope") or {}).get(
+                "universeCount") or len(rep["results"]),
             inputs={"seriesSnapshotId": rep.get("seriesSnapshotId"),
                     "featureSetId": (pinned or {}).get("featureSetId")})
         release_id = manifest["releaseId"]
         if pinned:
             engine.bind_release(release_id, pinned["featureSetId"])
+        md_path.write_text(render_markdown(rep))
         json_path.write_text(json.dumps(rep, ensure_ascii=False, indent=1))
     print(json.dumps({"asOf": rep["asOf"], "counts": rep["counts"], "rs": rep["rs"],
                       "releaseId": release_id,

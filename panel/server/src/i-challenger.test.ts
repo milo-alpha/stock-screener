@@ -34,12 +34,14 @@ describe("i challenger shadow (shadow/audit only)", () => {
       fail: 446,
       unknown: 5,
       total: 518,
+      reconciles: true,
     });
     expect(CHALLENGER_META.frozenV2Ledger).toEqual({
       pass: 40,
       fail: 473,
       unknown: 5,
       total: 518,
+      reconciles: true,
     });
     expect(CHALLENGER_META.audit).toEqual({
       onePairTotal: 170,

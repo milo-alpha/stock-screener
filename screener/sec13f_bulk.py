@@ -36,6 +36,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import zipfile
 from collections import Counter
@@ -80,8 +81,11 @@ def load_mapping_cusips(path):
     """Universe CUSIP scope + per-ticker history from a mapping JSON.
 
     Accepts the panel sec13f-data shape
-    {tickers: {SYM: {cusip2026Q2, cusip2026Q3, figi}}} and the flat
-    {SYM: {cusip, figi}} shape. Returns (cusips set, per_ticker dict).
+    {tickers: {SYM: {cusipYYYYQn..., figi}}} -- any quarter keys
+    (cusip2026Q2, cusip2026Q3, cusip2027Q1, ...), discovered
+    dynamically and ordered chronologically, not hardcoded to the
+    quarters that existed when this was written -- and the flat
+    {SYM: {cusip, figi}} shape. Returns (cusips set, per_ticker).
     """
     raw = json.loads(Path(path).read_text())
     tickers = raw.get("tickers", raw) if isinstance(raw, dict) else {}
@@ -89,15 +93,19 @@ def load_mapping_cusips(path):
     for sym, rec in tickers.items():
         if not isinstance(rec, dict):
             continue
-        hist = [rec.get(k) for k in ("cusip2026Q2", "cusip2026Q3",
-                                     "cusip") if rec.get(k)]
-        hist = [c.upper() for c in hist]
+        quarter_keys = sorted(
+            (k for k in rec
+             if re.fullmatch(r"cusip\d{4}Q[1-4]", k)),
+            key=lambda k: (k[5:9], k[10]))
+        hist = [rec[k] for k in quarter_keys if rec.get(k)]
+        if rec.get("cusip"):
+            hist.append(rec["cusip"])
+        hist = list(dict.fromkeys(c.upper() for c in hist))
         if hist:
             per_ticker[sym.upper()] = {"cusips": hist,
                                        "figi": rec.get("figi")}
             cusips.update(hist)
     return cusips, per_ticker
-
 
 def sync_historical_cusips(conn, clock, per_ticker, registry,
                           valid_from, valid_to):
@@ -339,6 +347,10 @@ _QUALIFYING_H = ("(put_call IS NULL OR put_call='') "
                  "AND COALESCE(share_type,'SH')='SH' "
                  "AND COALESCE(shares,0)>0 "
                  "AND cusip IS NOT NULL AND cusip<>''")
+# Minus shares>0, so zero-share supplement rows can replace/remove.
+_QUALIFYING_H_ANY = ("(put_call IS NULL OR put_call='') "
+                     "AND COALESCE(share_type,'SH')='SH' "
+                     "AND cusip IS NOT NULL AND cusip<>''")
 
 
 def _agg_side(conn, accessions, period, panel):
@@ -350,27 +362,61 @@ def _agg_side(conn, accessions, period, panel):
     market-wide table (2026-12-21), while distinct (cusip, manager)
     sets are ~3.3M pairs. Figi is kept only when every qualifying
     row agrees on it (else None, never guessed).
+
+    Amendment semantics match EdgarArchive._effective_13f
+    (canonical): managers with >1 effective accession resolve per
+    (cusip, discretion, title) key -- later accession replaces,
+    split rows within one accession sum, zero-share supplement
+    removes the holder. Single-accession managers stream as
+    before.
     """
     agg = {}
-    accs = [a for group in accessions.values() for a in group]
+
+    def add(cusip, manager, figi, rows=1):
+        entry = agg.get(cusip)
+        if entry is None:
+            entry = agg[cusip] = [set(), 0, figi or None]
+        entry[0].add(manager)
+        entry[1] += rows
+        if figi:
+            if entry[2] is None:
+                entry[2] = figi
+            elif entry[2] != figi:
+                entry[2] = False  # disagreement: never guess
+
+    rank = {acc: (i, len(accs) > 1)
+            for accs in accessions.values()
+            for i, acc in enumerate(accs)}
+    deferred = {}
+    accs = list(rank)
     for i in range(0, len(accs), 5000):
         chunk = accs[i:i + 5000]
         marks = ",".join("?" * len(chunk))
-        for cusip, manager, figi in conn.execute(
-                "SELECT cusip,manager_cik,figi FROM holdings_13f "
-                f"WHERE accession IN ({marks}) "
-                f"AND period_of_report=? AND {_QUALIFYING_H}",
-                [*chunk, period]):
-            entry = agg.get(cusip)
-            if entry is None:
-                entry = agg[cusip] = [set(), 0, figi or None]
-            entry[0].add(manager)
-            entry[1] += 1
-            if figi:
-                if entry[2] is None:
-                    entry[2] = figi
-                elif entry[2] != figi:
-                    entry[2] = False  # disagreement: never guess
+        for acc, cusip, manager, figi, shares, discretion, title \
+                in conn.execute(
+                    "SELECT accession,cusip,manager_cik,figi,shares,"
+                    "discretion,title_of_class FROM holdings_13f "
+                    f"WHERE accession IN ({marks}) "
+                    f"AND period_of_report=? AND {_QUALIFYING_H_ANY}",
+                    [*chunk, period]):
+            r, multi = rank.get(acc, (0, False))
+            if multi:
+                key = (manager, cusip, discretion, title)
+                prev = deferred.get(key)
+                if prev is None or r > prev[0]:
+                    deferred[key] = [r, float(shares or 0), figi]
+                elif r == prev[0]:
+                    prev[1] += float(shares or 0)
+                    if figi and prev[2] and figi != prev[2]:
+                        prev[2] = False
+                    elif figi:
+                        prev[2] = figi
+            elif (shares or 0) > 0:
+                add(cusip, manager, figi)
+    for (manager, cusip, _d, _t), (_r, shares, figi) in \
+            deferred.items():
+        if shares > 0:
+            add(cusip, manager, figi or None)
     return {cusip: (len(managers), len(managers & panel), rows,
                     figi or None)
             for cusip, (managers, rows, figi) in agg.items()}

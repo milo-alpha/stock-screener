@@ -13,6 +13,7 @@ re-verifying its content hash. Retention: newest `keep` releases
 import hashlib
 import json
 import os
+import re
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,13 @@ from .db import ROOT
 DEFAULT_RELEASES = ROOT / "data" / "releases"
 MIN_COVERAGE = 0.98      # Sol default: 98% valid-bar release gate
 KEEP = 5
+# publish() mints <UTC stamp>-<12 hex>[ -<pid> on collision].
+RELEASE_ID_RE = re.compile(r"^\d{8}T\d{6}Z-[0-9a-f]{12}(-\d+)?$")
+
+
+def valid_release_id(release_id):
+    return isinstance(release_id, str) and \
+        RELEASE_ID_RE.match(release_id) is not None
 
 
 class ReleaseValidationError(Exception):
@@ -60,7 +68,23 @@ def validate_payload(payload, expected_count=None, min_coverage=MIN_COVERAGE):
         raise ReleaseValidationError("duplicate securityIds in release rows")
     valid = sum(1 for r in rows
                 if r.get("close") is not None or r.get("valid") is True)
-    expected = expected_count or len(rows)
+    # Universe denominator: a limited/partial scan must never
+    # publish as the current release. The declared full-universe
+    # size in the payload wins over a caller-supplied expected_count
+    # (passing len(results) made the coverage gate tautological),
+    # and an explicitly partial payload is refused outright even
+    # if its truncated coverage ratio would pass the gate.
+    detail = payload.get("universeDetail") or {}
+    declared = detail.get("unionCount") or \
+        (payload.get("counts") or {}).get("universeSize")
+    scanned = detail.get("scannedCount")
+    if detail.get("isPartial") or (declared and scanned is not None
+                                   and scanned < declared):
+        raise ReleaseValidationError(
+            f"partial scan ({scanned}/{declared} of universe) "
+            "must not publish as a release")
+    expected = max(expected_count or 0, declared or 0, len(rows)) \
+        if declared else (expected_count or len(rows))
     ratio = valid / expected if expected else 0.0
     if ratio < min_coverage:
         raise ReleaseValidationError(
@@ -169,6 +193,9 @@ class ReleaseStore:
             "SELECT manifest_json FROM releases ORDER BY seq DESC")]
 
     def manifest(self, release_id):
+        if not valid_release_id(release_id):
+            raise ReleaseValidationError(
+                f"release id format invalid: {release_id!r}")
         path = self.root / release_id / "manifest.json"
         if not path.exists():
             raise ReleaseValidationError(f"release not retained: {release_id}")

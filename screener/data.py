@@ -286,11 +286,24 @@ class YahooBarsGate:
         if self._loaded_path == path:
             return
         self._loaded_path = path
+        if not path.exists():
+            self._cooldown_until = 0.0
+            return
         try:
             state = json.loads(path.read_text())
-            self._cooldown_until = float(state.get("cooldown_until") or 0)
-        except Exception:
-            self._cooldown_until = 0.0
+            until = float(state.get("cooldown_until") or 0)
+            if not (until >= 0) or until != until:  # negative/NaN
+                raise ValueError("cooldown_until invalid")
+            self._cooldown_until = until
+        except Exception as exc:
+            # Fail closed: a corrupt gate file must not reset an
+            # active 429 cooldown to zero (the old behaviour).
+            # Assume a default cooldown from now; the corrupt file
+            # is left in place as evidence until record_429
+            # persists a fresh state over it.
+            log.warning("yahoo bars gate state corrupt (%s); "
+                        "failing closed with default cooldown", exc)
+            self._cooldown_until = self.clock() + 600.0
 
     def _persist(self):
         try:

@@ -15,6 +15,7 @@
 // descriptive and unvalidated) and are selectable conditions.
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ApiResponse } from "./api";
+import { Modal, useDialog } from "./dialog";
 import type { api } from "./api";
 
 export type Stock = ApiResponse<typeof api, "getScan">["results"][number];
@@ -67,7 +68,8 @@ const TRI: [string, string][] = [
 const triTest =
   (get: (s: Stock) => string) =>
   (s: Stock, v: CondValue): boolean =>
-    v === "notfail" ? get(s) !== "fail" : get(s) === v;
+    // 非不符合 = pass or unknown only; not_applicable never hits it.
+    v === "notfail" ? get(s) === "pass" || get(s) === "unknown" : get(s) === v;
 const triFmt = (label: string) => (v: CondValue) =>
   `${label}：${TRI.find(([k]) => k === v)?.[1] ?? String(v)}`;
 const multiFmt =
@@ -101,7 +103,8 @@ const CANSLIM: [string, string][] = [
   ["I", "I 機構支持"],
   ["M", "M 市場方向"],
 ];
-export const SECTOR_ZH2: Record<string, string> = {
+// Single sector-label map for the whole panel (App imports this).
+export const SECTOR_ZH: Record<string, string> = {
   "Information Technology": "資訊科技",
   "Health Care": "醫療保健",
   Financials: "金融",
@@ -114,7 +117,7 @@ export const SECTOR_ZH2: Record<string, string> = {
   "Real Estate": "房地產",
   Materials: "原材料",
 };
-const SECTORS = Object.keys(SECTOR_ZH2);
+const SECTORS = Object.keys(SECTOR_ZH);
 const CHART_TYPES: [string, string][] = [
   ["DOUBLE_BOTTOM", "雙底"], ["DOUBLE_TOP", "雙頂"],
   ["HEAD_SHOULDERS", "頭肩頂"], ["INVERSE_HEAD_SHOULDERS", "頭肩底"],
@@ -139,11 +142,94 @@ const CANDLE_TYPES: [string, string][] = [
   ["three_white_soldiers", "三白兵"], ["three_black_crows", "三黑鴉"],
 ];
 
+// Unified Pattern Scan catalog (65 detectors, muse.pattern_engine.v1).
+// Zero-hit types are absent options (runtime-derived from rows; the
+// static list is only the no-rows fallback for saved-strategy load).
+const PS_TYPES: [string, string][] = [
+  ["SYMMETRIC_TRIANGLE_BULLISH", "對稱三角形（上升背景）"],
+  ["SYMMETRIC_TRIANGLE_BEARISH", "對稱三角形（下降背景）"],
+  ["DOUBLE_BOTTOM", "雙底"],
+  ["DOUBLE_TOP", "雙頂"],
+  ["BULL_FLAG", "牛旗"],
+  ["BEAR_FLAG", "熊旗"],
+  ["FALLING_WEDGE", "下降楔形"],
+  ["RISING_WEDGE", "上升楔形"],
+  ["TRIPLE_BOTTOM", "三重底"],
+  ["TRIPLE_TOP", "三重頂"],
+  ["INVERSE_HEAD_SHOULDERS", "頭肩底"],
+  ["HEAD_SHOULDERS", "頭肩頂"],
+  ["CUP_HANDLE", "杯柄"],
+  ["INVERSE_CUP_HANDLE", "倒杯柄（熊市杯）"],
+  ["ROUNDING_BOTTOM", "圓底"],
+  ["ROUNDING_TOP", "圓頂"],
+  ["ASCENDING_TRIANGLE", "上升三角形"],
+  ["DESCENDING_TRIANGLE", "下降三角形"],
+  ["SYMMETRIC_TRIANGLE", "對稱三角形"],
+  ["HIGH_TIGHT_FLAG", "高而緊旗形"],
+  ["VCP", "VCP"],
+  ["RECTANGLE", "矩形區間"],
+  ["CHANNEL_UP", "上升通道"],
+  ["CHANNEL_DOWN", "下降通道"],
+  ["CHANNEL", "通道"],
+  ["BROADENING_BOTTOM", "擴散底"],
+  ["BROADENING_TOP", "擴散頂"],
+  ["MULTIPLE_BOTTOM", "多重底"],
+  ["MULTIPLE_TOP", "多重頂"],
+  ["PIPE_BOTTOM", "管狀底"],
+  ["PIPE_TOP", "管狀頂"],
+  ["ISLAND_REVERSAL_BOTTOM", "島形反轉底"],
+  ["ISLAND_REVERSAL_TOP", "島形反轉頂"],
+  ["HORIZONTAL_SUPPORT", "水平支撐"],
+  ["HORIZONTAL_RESISTANCE", "水平阻力"],
+  ["TL_SUPPORT", "趨勢線支撐"],
+  ["TL_RESISTANCE", "趨勢線阻力"],
+  ["ABCD_BULLISH", "ABCD（看漲）"],
+  ["BROADENING_WEDGE_ASCENDING", "擴散楔形上升"],
+  ["WOLFE_WAVE_BULLISH", "Wolfe Wave（看漲）"],
+  ["DIAMOND_BOTTOM", "菱形底"],
+  ["HORN_TOP", "角狀頂"],
+  ["DIAMOND_TOP", "菱形頂"],
+  ["BAT_BULLISH", "Bat（看漲）"],
+  ["ASCENDING_SCALLOP", "上升扇貝"],
+  ["CRAB_BULLISH", "Crab（看漲）"],
+  ["BEAR_PENNANT", "熊三角旗"],
+  ["DESCENDING_SCALLOP", "下降扇貝"],
+  ["WOLFE_WAVE_BEARISH", "Wolfe Wave（看跌）"],
+  ["BROADENING_RIGHT_ANGLED_DESCENDING", "擴散直角下降"],
+  ["ABCD_BEARISH", "ABCD（看跌）"],
+  ["BROADENING_WEDGE_DESCENDING", "擴散楔形下降"],
+  ["HORN_BOTTOM", "角狀底"],
+  ["BULL_PENNANT", "牛三角旗"],
+  ["BUTTERFLY_BEARISH", "Butterfly（看跌）"],
+  ["BROADENING_RIGHT_ANGLED_ASCENDING", "擴散直角上升"],
+  ["GARTLEY_BEARISH", "Gartley（看跌）"],
+  ["BARR_BOTTOM", "Bump-and-Run 底"],
+  ["GARTLEY_BULLISH", "Gartley（看漲）"],
+  ["BAT_BEARISH", "Bat（看跌）"],
+  ["BARR_TOP", "Bump-and-Run 頂"],
+  ["BUTTERFLY_BULLISH", "Butterfly（看漲）"],
+  ["CRAB_BEARISH", "Crab（看跌）"],
+  ["COMPLEX_HEAD_SHOULDERS", "複雜頭肩頂"],
+  ["COMPLEX_INVERSE_HEAD_SHOULDERS", "複雜頭肩底"],
+];
+export const PS_STATUS_ZH: Record<string, string> = {
+  forming: "形成中", just_breakout: "剛突破", confirmed: "已確認",
+  extended: "已延伸", expired: "已過期／失效",
+};
+export const PS_TIMEFRAME_ZH: Record<string, string> = {
+  daily: "日線", weekly: "週線", monthly: "月線",
+};
+const psNameZh = (pattern: string) =>
+  PS_TYPES.find(([k]) => k === pattern)?.[1] ?? pattern;
+const psEntries = (s: Stock) => s.patternScan.entries ?? [];
+
 const chartPats = (s: Stock) =>
   s.chartPat.primary ? [s.chartPat.primary, ...s.chartPat.secondary] : s.chartPat.secondary;
 const pivotDistPct = (s: Stock): number | null => {
   const p = s.canSlim.evidence.S?.pivot ?? null;
-  return p && p > 0 ? (s.close / p - 1) * 100 : null;
+  // Round off float noise so an exact -3.00% (97 vs pivot 100) is not
+  // excluded from a [-3, 0] range by 3e-15.
+  return p && p > 0 ? Math.round((s.close / p - 1) * 100 * 1e6) / 1e6 : null;
 };
 const epsCGrowth = (s: Stock): number | null => {
   const c = s.canSlim.evidence.C;
@@ -225,7 +311,7 @@ export const COND_DEFS: CondDef[] = [
     def: "pass", available: true,
     test: triTest((s) => s.canSlim.rules[key] ?? "unknown"),
     fmt: triFmt(label),
-    hint: key === "I" ? "I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）；現池通過 91／未通過 422／未知 5，未知永不迫做 pass/fail" :
+    hint: key === "I" ? "I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）；ledger／現池計數見總覽機構持股報告，未知永不迫做 pass/fail" :
       key === "N" ? "創 252 日新高可判通過；8-K 只作申報證據，未創高者待補" :
       key === "M" ? "本地市場代理，非 IBD 確認" : undefined,
   })),
@@ -265,8 +351,9 @@ export const COND_DEFS: CondDef[] = [
     "Engine release pinned feature（含 amendments／遲報 panel）；unknown（XOM artifact／VYLR 無對照）不命中；描述 only，正式 I 見 can_I"),
   // I v1 ENFORCED (i.public_13f_broadening.v1): H1>=20 and
   // gain>=max(5,ceil(5% H0)) on the comparable cohort (resolution
-  // 98.13% >= 95%). Ledger pass 92 / fail 423 / unknown 3, current
-  // pool 91/422/5. This outcome IS official CAN SLIM I (can_I above);
+  // 98.13% >= 95%). Ledger / current-pool counts live in the scan
+  // payload meta (institutional.iShadow, computed server-side from the
+  // embedded rows) — not repeated here. This outcome IS official I;
   // this condition is kept for provenance (H0/H1 detail in why-matched)
   // and always agrees with can_I. Enforced 2026-12-22 by operator
   // decision; promotion gate UNMET (1/2, 0/2), not a gate pass.
@@ -274,7 +361,7 @@ export const COND_DEFS: CondDef[] = [
     [["pass", "通過"], ["fail", "未通過"],
      ["unknown", "未知"], ["not_applicable", "不適用"]], ["pass"],
     (s, v) => inMulti(v, s.sec13f.iShadow.outcome),
-    "i.public_13f_broadening.v1 enforced：H1≥20 且增減≥max(5, ceil(5% H0))，cohort 解析 98.13%≥95%；ledger 通過 92／未通過 423／未知 3，現池 91／422／5。結果就係正式 I（同上方「I 機構支持」一致，呢個條件保留 provenance）。I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）"),
+    "i.public_13f_broadening.v1 enforced：H1≥20 且增減≥max(5, ceil(5% H0))，cohort 解析 98.13%≥95%；ledger／現池計數見總覽機構持股報告。結果就係正式 I（同上方「I 機構支持」一致，呢個條件保留 provenance）。I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）"),
   // 圖表形態 (primary + secondary, any match)
   multi("chart_type", "圖表形態", "圖表形態類型", CHART_TYPES, ["BULL_FLAG"],
     (s, v) => chartPats(s).some((p) => inMulti(v, p.pattern)),
@@ -308,17 +395,69 @@ export const COND_DEFS: CondDef[] = [
     ["up"],
     (s, v) => s.structure.channel !== null && inMulti(v, s.structure.channel.direction),
     "自行計算 · 描述性 · 未驗證；只適用已有通道形態嘅股票，方向由近60日收市回歸斜率判定（±1%/20日內為橫行）"),
+  // 統一形態 (Phase 6, Pattern Scan data): quality/RR/timeframe/
+  // status/direction/type/dist are GROUPED same-instance conditions —
+  // one pattern instance must satisfy all of them together (see
+  // COND_GROUPS). quality = geometric fit, not probability; RR =
+  // descriptive level arithmetic, not advice; RR unknown (null +
+  // reason) is 待補, never zero and never a silent fail.
+  multi("ps_type", "統一形態", "統一形態類型（Pattern Scan）", PS_TYPES,
+    ["DOUBLE_BOTTOM"],
+    (s, v) => psEntries(s).some((e) => inMulti(v, e.pattern)),
+    "65 種偵測器逐種可選；與下方狀態／方向／週期／質素／RR 同一實例判定",
+    ["CUP_HANDLE", "ISLAND_REVERSAL_TOP", "ISLAND_REVERSAL_BOTTOM",
+     "COMPLEX_HEAD_SHOULDERS", "COMPLEX_INVERSE_HEAD_SHOULDERS"]),
+  multi("ps_status", "統一形態", "統一形態狀態",
+    [["forming", "形成中"], ["just_breakout", "剛突破"],
+     ["confirmed", "已確認"], ["extended", "已延伸"],
+     ["expired", "已過期／失效"]],
+    ["forming", "just_breakout", "confirmed"],
+    (s, v) => psEntries(s).some((e) => inMulti(v, e.status5))),
+  multi("ps_direction", "統一形態", "統一形態方向",
+    [["bullish", "看漲"], ["bearish", "看跌"], ["neutral", "中性"]],
+    ["bullish"],
+    (s, v) => psEntries(s).some((e) => inMulti(v, e.direction))),
+  multi("ps_timeframe", "統一形態", "統一形態週期",
+    [["daily", "日線"], ["weekly", "週線"], ["monthly", "月線"]],
+    ["daily"],
+    (s, v) => psEntries(s).some((e) => inMulti(v, e.timeframe)),
+    "1H/4H 無數據源，未匯出，唔會捏造"),
+  num("ps_quality", "統一形態", "統一形態質素（幾何契合）", "min",
+    0, 100, 5, "", 70,
+    (s) => (psEntries(s).length
+      ? Math.max(...psEntries(s).map((e) => e.quality)) : null),
+    "0–100 幾何契合度，唔係勝率"),
+  num("ps_rr", "統一形態", "統一形態 RR", "min", 0, 5, 0.1, "", 1,
+    (s) => {
+      const known = psEntries(s).filter((e) => e.rr !== null);
+      return known.length ? Math.max(...known.map((e) => e.rr as number)) : null;
+    },
+    "描述性水平運算（入場／止蝕／量度目標），非建議；RR 未知屬待補"),
+  {
+    id: "ps_dist", cat: "統一形態", label: "統一形態距觸發價",
+    kind: "range", min: -30, max: 30, step: 1, unit: "%",
+    def: [-5, 0], available: true,
+    test: (s, v) => {
+      const [lo, hi] = v as [number, number];
+      return psEntries(s).some(
+        (e) => e.distPct !== null && e.distPct >= lo && e.distPct <= hi);
+    },
+    fmt: (v) => Array.isArray(v)
+      ? `統一形態距觸發價 ${(v as [number, number])[0]}% 至 ${(v as [number, number])[1]}%`
+      : `統一形態距觸發價 ${v}%`,
+  },
   // VCP・杯柄・樞紐
   multi("pat_type", "VCP・杯柄", "VCP／杯柄類型",
     [["VCP", "VCP 波動收縮"], ["CUP", "杯柄"]], ["VCP"],
     (s, v) => {
       const p = s.pat.pattern ?? "";
       return (inMulti(v, "VCP") && p === "VCP") || (inMulti(v, "CUP") && p.includes("CUP"));
-    }, undefined, ["CUP"]),
+    }, "杯柄本次快照可以係 0 檔，照實顯示 0，唔會靜默取消條件"),
   multi("pat_state", "VCP・杯柄", "VCP／杯柄狀態",
     [["candidate", "候選"], ["weak_breakout", "弱量突破"], ["confirmed_breakout", "確認突破"],
      ["extended", "已延伸"], ["similar_not_uptrend", "結構相似・未處上升趨勢"],
-     ["invalidated", "已失效"], ["expired", "已過期"], ["no_setup", "無形態"]],
+     ["invalidated", "已失效"], ["expired", "已過期"], ["no_setup", "無形態"],
+     ["insufficient_data", "數據不足"]],
     ["candidate"],
     (s, v) => inMulti(v, s.pat.state === "weak" ? "weak_breakout"
       : s.pat.state === "confirmed" ? "confirmed_breakout" : s.pat.state)),
@@ -327,9 +466,11 @@ export const COND_DEFS: CondDef[] = [
   num("vcp_count", "VCP・杯柄", "VCP 收縮次數", "stepper", 0, 5, 1, "次", 2,
     (s) => (s.pat.pattern === "VCP" ? s.pat.contractions.length : null)),
   num("vcp_first_depth", "VCP・杯柄", "VCP 首次收縮深度", "max", 3, 40, 1, "%", 25,
-    (s) => (s.pat.contractions[0] !== undefined ? s.pat.contractions[0] * 100 : null)),
+    (s) => (s.pat.pattern === "VCP" && s.pat.contractions[0] !== undefined
+      ? s.pat.contractions[0] * 100 : null)),
   num("vcp_last_depth", "VCP・杯柄", "VCP 末次收縮深度", "max", 1, 20, 1, "%", 10,
     (s) => {
+      if (s.pat.pattern !== "VCP") return null;
       const c = s.pat.contractions[s.pat.contractions.length - 1];
       return c !== undefined ? c * 100 : null;
     }),
@@ -368,12 +509,17 @@ export const COND_DEFS: CondDef[] = [
     [["tl_resistance", "TL Resistance 阻力線"], ["tl_support", "TL Support 支撐線"],
      ["tl_near", "近趨勢線（投影≤3%）"], ["tl_up", "上升趨勢線"], ["tl_down", "下降趨勢線"]],
     ["tl_support"],
-    (s, v) => s.structure.trendlines.some((t) =>
-      (inMulti(v, "tl_resistance") && t.kind === "resistance") ||
-      (inMulti(v, "tl_support") && t.kind === "support") ||
-      (inMulti(v, "tl_near") && Math.abs(t.distPct) <= 3) ||
-      (inMulti(v, "tl_up") && t.direction === "up") ||
-      (inMulti(v, "tl_down") && t.direction === "down")),
+    // Same-instance: one trendline must satisfy every selected
+    // category (kind / near / direction); OR only within a category.
+    (s, v) => s.structure.trendlines.some((t) => {
+      const kinds = ["tl_resistance", "tl_support"].filter((k) => inMulti(v, k));
+      const dirs = ["tl_up", "tl_down"].filter((k) => inMulti(v, k));
+      return (kinds.length === 0 ||
+          kinds.some((k) => t.kind === (k === "tl_resistance" ? "resistance" : "support"))) &&
+        (!inMulti(v, "tl_near") || Math.abs(t.distPct) <= 3) &&
+        (dirs.length === 0 ||
+          dirs.some((k) => t.direction === (k === "tl_up" ? "up" : "down")));
+    }),
     "自行計算 · 描述性 · 未驗證；已確認轉折趨勢線外推至最後一棒，斜率 ±0.5%/20日內為橫行"),
   // S 代理與樞紐
   multi("s_mode", "S 代理與樞紐", "S 代理模式（任一通過）",
@@ -430,7 +576,7 @@ export const COND_DEFS: CondDef[] = [
     (s) => s.rangePct),
   // 分類
   multi("sector", "分類", "行業（GICS）",
-    SECTORS.map((x) => [x, SECTOR_ZH2[x] ?? x] as [string, string]),
+    SECTORS.map((x) => [x, SECTOR_ZH[x] ?? x] as [string, string]),
     ["Information Technology"], (s, v) => inMulti(v, s.sector)),
   multi("index_member", "分類", "指數成分",
     [["SPX", "SPX 標普500"], ["NDX", "NDX 納指100"], ["DJI", "DJI 道指30"]],
@@ -462,8 +608,39 @@ function roundToStep(n: number, step: number): number {
   const r = Math.round(n / step) * step;
   return Math.round(r * 1000) / 1000;
 }
+/** Runtime absent options per condition, derived from the actual
+    rows (see runtimeAbsentOptions). When supplied it overrides the
+    static absentOptions fallback, so a reseed that introduces a
+    previously-absent type (e.g. HIGH_TIGHT_FLAG / cup chart) makes
+    it selectable automatically, and a type that disappears becomes
+    未出現 instead of a phantom selectable 0-hit option. */
+export type AbsentMap = Record<string, string[]>;
+
+export function runtimeAbsentOptions(rows: Stock[]): AbsentMap {
+  const present = (pick: (s: Stock) => string[]) => {
+    const set = new Set<string>();
+    for (const s of rows) for (const k of pick(s)) set.add(k);
+    return set;
+  };
+  const absentFor = (id: string, seen: Set<string>) =>
+    (COND_BY_ID.get(id)?.options ?? [])
+      .map(([k]) => k)
+      .filter((k) => !seen.has(k));
+  return {
+    chart_type: absentFor("chart_type",
+      present((s) => chartPats(s).map((x) => x.pattern))),
+    candle_type: absentFor("candle_type",
+      present((s) => s.candle.signals.map((g) => g.key))),
+    ps_type: absentFor("ps_type",
+      present((s) => psEntries(s).map((e) => e.pattern))),
+  };
+}
+export const effectiveAbsent = (
+  def: CondDef, absent?: AbsentMap,
+): string[] | undefined => absent?.[def.id] ?? def.absentOptions;
+
 export function normalizeValue(
-  def: CondDef, raw: unknown,
+  def: CondDef, raw: unknown, absent?: AbsentMap,
 ): { value: CondValue | null; reason?: string } {
   if (!def.available) return { value: null, reason: "本次快照未匯出" };
   if (def.kind === "multi") {
@@ -477,7 +654,7 @@ export function normalizeValue(
       const x = rawX === "dark_cloud_cover" ? "dark_cloud" : rawX;
       if (typeof x !== "string" || !options.some(([k]) => k === x)) {
         dropped.push(String(x));
-      } else if (def.absentOptions?.includes(x)) {
+      } else if (effectiveAbsent(def, absent)?.includes(x)) {
         dropped.push(`${options.find(([k]) => k === x)?.[1] ?? x}（本次快照未出現）`);
       } else if (def.disabledOptions?.[x]) {
         dropped.push(`${options.find(([k]) => k === x)?.[1] ?? x}（不可選）`);
@@ -519,7 +696,7 @@ export function normalizeValue(
   return { value: roundToStep(clamped, def.step ?? 1) };
 }
 export function normalizeConds(
-  raw: Record<string, unknown>,
+  raw: Record<string, unknown>, absent?: AbsentMap,
 ): { conds: Record<string, CondValue>; dropped: DroppedCond[] } {
   const conds: Record<string, CondValue> = {};
   const dropped: DroppedCond[] = [];
@@ -534,7 +711,7 @@ export function normalizeConds(
       dropped.push({ condId: id, reason: "未知條件" });
       continue;
     }
-    const { value, reason } = normalizeValue(def, raw[id]);
+    const { value, reason } = normalizeValue(def, raw[id], absent);
     if (value === null) dropped.push({ condId: id, reason: reason ?? "無效" });
     else {
       conds[id] = value;
@@ -554,9 +731,10 @@ export function sortedCondEntries(conds: CondState): [string, CondEntry][] {
 /** Live preview count: exactly the evaluator the result list uses. */
 export function previewCount(
   rows: Stock[], conds: CondState, id: string, value: CondValue,
+  absent?: AbsentMap,
 ): number {
   const def = COND_BY_ID.get(id);
-  const normalized = def ? normalizeValue(def, value).value : null;
+  const normalized = def ? normalizeValue(def, value, absent).value : null;
   if (normalized === null) return evalConds(rows, conds).length;
   return evalConds(rows, {
     ...conds, [id]: { value: normalized, source: "manual" },
@@ -583,7 +761,18 @@ export function evalCond(s: Stock, id: string, v: CondValue): boolean {
 export function evalConds(rows: Stock[], conds: CondState): Stock[] {
   const entries = sortedCondEntries(conds);
   if (entries.length === 0) return rows;
-  return rows.filter((s) => entries.every(([id, e]) => evalCond(s, id, e.value)));
+  const grouped = new Set<string>();
+  for (const g of COND_GROUPS) {
+    const present = entries.filter(([id]) => g.condIds.includes(id));
+    if (present.length > 0) for (const [id] of present) grouped.add(id);
+  }
+  return rows.filter((s) =>
+    entries.every(([id, e]) => grouped.has(id) || evalCond(s, id, e.value)) &&
+    COND_GROUPS.every((g) => {
+      const present = entries.filter(([id]) => g.condIds.includes(id));
+      return present.length === 0 ||
+        groupEvaluation(s, g, present).state === "pass";
+    }));
 }
 
 // ---- Four-state evaluation (v2.1 core, mirrors engine
@@ -613,7 +802,9 @@ export function evaluateAnd(
 }
 
 const triZh = (v: string) =>
-  v === "pass" ? "通過" : v === "fail" ? "不符合" : "待補";
+  v === "pass" ? "通過"
+    : v === "fail" ? "不符合"
+    : v === "not_applicable" ? "不適用" : "待補";
 const optZh = (def: CondDef, key: string) =>
   def.options?.find(([k]) => k === key)?.[1] ?? key;
 
@@ -688,6 +879,24 @@ function observedOf(def: CondDef, s: Stock): string | null {
         : s.structure.trendlines.map((t) =>
             `${t.kind === "resistance" ? "TL Resistance" : "TL Support"} ${t.direction === "up" ? "上升" : t.direction === "down" ? "下降" : "橫行"}（投影距 ${t.distPct}%）`,
           ).join("；");
+    case "ps_type":
+    case "ps_status":
+    case "ps_direction":
+    case "ps_timeframe": {
+      const es = psEntries(s);
+      if (es.length === 0) return null;
+      const seen = [...new Set(es.map((e) =>
+        id === "ps_type" ? psNameZh(e.pattern)
+          : id === "ps_status" ? (PS_STATUS_ZH[e.status5] ?? e.status5)
+          : id === "ps_timeframe" ? (PS_TIMEFRAME_ZH[e.timeframe] ?? e.timeframe)
+          : optZh(def, e.direction)))];
+      return seen.join("、");
+    }
+    case "ps_dist": {
+      const es = psEntries(s).filter((e) => e.distPct !== null);
+      if (es.length === 0) return null;
+      return es.map((e) => `${psNameZh(e.pattern)} ${e.distPct}%`).join("、");
+    }
     case "pat_type": return s.pat.pattern ?? "無形態";
     case "pat_state": return optZh(def,
       s.pat.state === "weak" ? "weak_breakout"
@@ -697,7 +906,7 @@ function observedOf(def: CondDef, s: Stock): string | null {
     case "s_mode":
       return (["base_high", "pattern", "recent_breakout"] as const)
         .map((k) => `${optZh(def, k)}：${triZh(s.sModes[k].status)}`).join("；");
-    case "sector": return SECTOR_ZH2[s.sector] ?? s.sector;
+    case "sector": return SECTOR_ZH[s.sector] ?? s.sector;
     case "index_member": return s.indices.join("／");
     default:
       if (id.startsWith("candle_")) {
@@ -725,6 +934,7 @@ function isNotApplicable(def: CondDef, s: Stock): boolean {
   if (def.id === "chart_dist" || def.id === "chart_target_dist") {
     return s.chartPat.primary === null;
   }
+  if (def.id.startsWith("ps_")) return psEntries(s).length === 0;
   return false;
 }
 
@@ -784,6 +994,12 @@ export function evalCondDetail(s: Stock, id: string, v: CondValue): CondDetail {
       observed: "待補（無數據）", threshold, source: "manual",
     };
   }
+  if (observed === "不適用") {
+    return { id, label: def.label, state: "na", observed, threshold, source: "manual" };
+  }
+  if (def.id === "i_shadow" && s.sec13f.iShadow.outcome === "not_applicable") {
+    return { id, label: def.label, state: "na", observed, threshold, source: "manual" };
+  }
   if (def.id === "i_shadow" && s.sec13f.iShadow.outcome === "unknown") {
     // Unknown evidence is 待補, never a fail, unless the user
     // explicitly selected unknown (handled by the pass branch above).
@@ -803,10 +1019,268 @@ export function evalCondDetail(s: Stock, id: string, v: CondValue): CondDetail {
   return { id, label: def.label, state: "fail", observed, threshold, source: "manual" };
 }
 
-/** Why-matched rows for one stock under the current condition set. */
+
+// ---- Grouped same-instance conditions ----
+// Pattern/candle conditions describe ONE instance (a chart pattern, a
+// candlestick signal, the VCP/cup setup, a Pattern Scan entry). When
+// several conditions from a group are set, a single instance must
+// satisfy all of them together: type from one pattern + status from
+// another (or bias from one candle + strength from another) never
+// matches. Why-matched names the matched instance. Instance test
+// results are four-state: true / false / "unknown" (data missing on
+// that instance, e.g. RR null) / "na" (condition does not apply to
+// that instance, e.g. VCP depth on a cup). Group state is the OR over
+// instances: pass > unknown > na (all instances na) > fail.
+type InstResult = boolean | "unknown" | "na";
+interface GroupInstance {
+  label: string;
+  test: (condId: string, v: CondValue) => InstResult;
+}
+interface CondGroup {
+  id: string;
+  label: string;
+  condIds: string[];
+  instances: (s: Stock) => GroupInstance[];
+  emptyState: (s: Stock) => CondState4;
+  emptyObserved: string;
+}
+const inRange = (v: CondValue, x: number | null): InstResult => {
+  if (x === null || !Number.isFinite(x)) return "unknown";
+  const [lo, hi] = v as [number, number];
+  return x >= lo && x <= hi;
+};
+const dirZh = (d: string) =>
+  d === "bullish" ? "看漲" : d === "bearish" ? "看跌" : "中性";
+
+export const COND_GROUPS: CondGroup[] = [
+  {
+    id: "chart", label: "圖表形態",
+    condIds: ["chart_type", "chart_status", "chart_dir",
+      "chart_dist", "chart_target_dist"],
+    emptyState: () => "na",
+    emptyObserved: "不適用（無圖表形態）",
+    instances: (s) => chartPats(s).map((pat) => ({
+      label: `${pat.nameZh}（${pat.extended && pat.status === "confirmed" ? "已延伸" : pat.statusLabel}・${dirZh(pat.direction)}）`,
+      test: (id, v) => {
+        switch (id) {
+          case "chart_type": return inMulti(v, pat.pattern);
+          case "chart_status":
+            return inMulti(v,
+              pat.extended && pat.status === "confirmed" ? "extended" : pat.status);
+          case "chart_dir": return inMulti(v, pat.direction);
+          case "chart_dist": return inRange(v, pat.distPct);
+          case "chart_target_dist":
+            return pat.target === null || s.close <= 0
+              ? "unknown"
+              : inRange(v, (pat.target / s.close - 1) * 100);
+          default: return false;
+        }
+      },
+    })),
+  },
+  {
+    id: "candle", label: "燭台",
+    condIds: ["candle_type", "candle_bias", "candle_dir",
+      "candle_short_trend", "candle_macro_trend", "candle_strength",
+      "candle_confirm", "candle_vol_confirm", "candle_near_key",
+      "candle_bars_ago"],
+    emptyState: () => "na",
+    emptyObserved: "不適用（近3日無燭台訊號）",
+    instances: (s) => s.candle.signals.map((g) => ({
+      label: `${g.nameZh}（${g.barsAgo}日前・${g.strength}星・${dirZh(g.bias)}）`,
+      test: (id, v) => {
+        switch (id) {
+          case "candle_type": return inMulti(v, g.key);
+          case "candle_bias": return inMulti(v, g.bias);
+          case "candle_dir": return inMulti(v, g.direction);
+          case "candle_short_trend": return inMulti(v, g.shortTrend);
+          case "candle_macro_trend": return inMulti(v, g.macroTrend);
+          case "candle_strength": return g.strength >= (v as number);
+          case "candle_confirm":
+            return inMulti(v, g.needsConfirm ? "yes" : "no");
+          case "candle_vol_confirm":
+            return inMulti(v, g.volumeConfirm ? "yes" : "no");
+          case "candle_near_key":
+            return inMulti(v, g.nearKeyLevel ? "yes" : "no");
+          case "candle_bars_ago": return g.barsAgo <= (v as number);
+          default: return false;
+        }
+      },
+    })),
+  },
+  {
+    id: "pat", label: "VCP／杯柄",
+    condIds: ["pat_type", "pat_state", "pat_dist", "vcp_count",
+      "vcp_first_depth", "vcp_last_depth", "pat_trend_ok"],
+    emptyState: () => "na",
+    emptyObserved: "不適用（無形態）",
+    instances: (s) => [{
+      label: `${s.pat.pattern ?? "無形態"}（${s.pat.state}）`,
+      test: (id, v) => {
+        const pat = s.pat;
+        switch (id) {
+          case "pat_type": {
+            const name = pat.pattern ?? "";
+            return (inMulti(v, "VCP") && name === "VCP") ||
+              (inMulti(v, "CUP") && name.includes("CUP"));
+          }
+          case "pat_state":
+            return inMulti(v, pat.state === "weak" ? "weak_breakout"
+              : pat.state === "confirmed" ? "confirmed_breakout" : pat.state);
+          case "pat_dist": return inRange(v, pat.distPct);
+          case "vcp_count":
+            return pat.pattern !== "VCP" ? "na"
+              : pat.contractions.length >= (v as number);
+          case "vcp_first_depth":
+            return pat.pattern !== "VCP" || pat.contractions[0] === undefined
+              ? "na" : pat.contractions[0] * 100 <= (v as number);
+          case "vcp_last_depth": {
+            const c = pat.contractions[pat.contractions.length - 1];
+            return pat.pattern !== "VCP" || c === undefined
+              ? "na" : c * 100 <= (v as number);
+          }
+          case "pat_trend_ok":
+            return pat.trendOk === null ? "unknown"
+              : inMulti(v, pat.trendOk ? "yes" : "no");
+          default: return false;
+        }
+      },
+    }],
+  },
+  {
+    id: "ps", label: "統一形態",
+    condIds: ["ps_type", "ps_status", "ps_direction", "ps_timeframe",
+      "ps_quality", "ps_rr", "ps_dist"],
+    emptyState: (s) =>
+      s.patternScan.unknownReason === "not_in_pattern_scan"
+        ? "unknown" : "na",
+    emptyObserved: "不適用（無統一形態實例）",
+    instances: (s) => psEntries(s).map((e) => ({
+      label: `${psNameZh(e.pattern)}（${PS_TIMEFRAME_ZH[e.timeframe] ?? e.timeframe}・${PS_STATUS_ZH[e.status5] ?? e.status5}・${dirZh(e.direction)}・質素${e.quality}${e.rr !== null ? `・RR ${e.rr}` : "・RR待補"}）`,
+      test: (id, v) => {
+        switch (id) {
+          case "ps_type": return inMulti(v, e.pattern);
+          case "ps_status": return inMulti(v, e.status5);
+          case "ps_direction": return inMulti(v, e.direction);
+          case "ps_timeframe": return inMulti(v, e.timeframe);
+          case "ps_quality": return e.quality >= (v as number);
+          case "ps_rr":
+            return e.rr === null ? "unknown" : e.rr >= (v as number);
+          case "ps_dist": return inRange(v, e.distPct);
+          default: return false;
+        }
+      },
+    })),
+  },
+];
+const GROUP_BY_COND = new Map<string, CondGroup>();
+for (const g of COND_GROUPS) for (const id of g.condIds) GROUP_BY_COND.set(id, g);
+
+interface GroupEvaluation {
+  state: CondState4;
+  /** Instance that matched (pass) or best candidate (unknown). */
+  instance?: GroupInstance;
+  /** Per-condition result on `instance`. */
+  perCond: Map<string, InstResult>;
+  instances: GroupInstance[];
+}
+function groupEvaluation(
+  s: Stock, g: CondGroup, present: [string, CondEntry][],
+): GroupEvaluation {
+  const instances = g.instances(s);
+  if (instances.length === 0) {
+    return { state: g.emptyState(s), perCond: new Map(), instances };
+  }
+  let best: GroupEvaluation | null = null;
+  const rank: Record<CondState4, number> = {
+    pass: 3, unknown: 2, na: 1, fail: 0,
+  };
+  for (const inst of instances) {
+    const perCond = new Map<string, InstResult>();
+    for (const [id, e] of present) perCond.set(id, inst.test(id, e.value));
+    const vals = [...perCond.values()];
+    const state: CondState4 = vals.every((x) => x === true) ? "pass"
+      : vals.includes(false) ? "fail"
+      : vals.includes("unknown") ? "unknown" : "na";
+    if (!best || rank[state] > rank[best.state]) {
+      best = { state, instance: inst, perCond, instances };
+      if (state === "pass") break;
+    }
+  }
+  return best as GroupEvaluation;
+}
+
+/** Why-matched rows for one stock under the current condition set.
+    Grouped conditions share one matched instance (named in observed);
+    when no single instance satisfies the group, each row says so
+    instead of borrowing a hit from a different instance. */
 export function whyMatched(s: Stock, conds: CondState): CondDetail[] {
-  return sortedCondEntries(conds).map(([id, e]) => ({
-    ...evalCondDetail(s, id, e.value),
+  const entries = sortedCondEntries(conds);
+  const groupDetails = new Map<string, CondDetail>();
+  for (const g of COND_GROUPS) {
+    const present = entries.filter(([id]) => g.condIds.includes(id));
+    if (present.length === 0) continue;
+    const ev = groupEvaluation(s, g, present);
+    for (const [id, e] of present) {
+      const def = COND_BY_ID.get(id) as CondDef;
+      const threshold = def.fmt(e.value);
+      let detail: CondDetail;
+      if (ev.state === "pass" && ev.instance) {
+        detail = {
+          id, label: def.label, state: "pass",
+          observed: `同一實例：${ev.instance.label}`,
+          threshold, source: "manual",
+        };
+      } else if (ev.instances.length === 0) {
+        detail = {
+          id, label: def.label, state: ev.state,
+          observed: ev.state === "unknown"
+            ? "待補（未納入形態掃描）" : g.emptyObserved,
+          threshold, source: "manual",
+        };
+      } else if (ev.state === "unknown" && ev.instance) {
+        const mine = ev.perCond.get(id);
+        detail = {
+          id, label: def.label,
+          state: mine === "unknown" ? "unknown" : mine === "na" ? "na" : "pass",
+          observed: mine === "unknown"
+            ? `待補：${ev.instance.label}（此項數據未知）`
+            : `候選實例：${ev.instance.label}`,
+          threshold, source: "manual",
+        };
+      } else if (ev.state === "na" && ev.instance) {
+        detail = {
+          id, label: def.label, state: "na",
+          observed: `不適用：${ev.instance.label}`,
+          threshold, source: "manual",
+        };
+      } else {
+        // Fail: distinguish "this item hits on some other instance"
+        // (cross-instance borrowing would have passed) from no hit.
+        const solo = ev.instances.find(
+          (inst) => inst.test(id, e.value) === true);
+        const soloUnknown = !solo && ev.instances.some(
+          (inst) => inst.test(id, e.value) === "unknown");
+        const soloNa = !solo && !soloUnknown && ev.instances.every(
+          (inst) => inst.test(id, e.value) === "na");
+        detail = {
+          id, label: def.label,
+          state: solo ? "fail" : soloUnknown ? "unknown" : soloNa ? "na" : "fail",
+          observed: solo
+            ? `無同一${g.label}實例同時符合全部條件（此項命中於：${solo.label}）`
+            : soloUnknown
+              ? `待補（${g.label}實例此項數據未知）`
+              : soloNa
+                ? `不適用（${g.label}實例無此結構）`
+                : `無${g.label}實例符合此項（共 ${ev.instances.length} 個實例）`,
+          threshold, source: "manual",
+        };
+      }
+      groupDetails.set(id, detail);
+    }
+  }
+  return entries.map(([id, e]) => ({
+    ...(groupDetails.get(id) ?? evalCondDetail(s, id, e.value)),
     source: e.sourceName ?? e.source,
   }));
 }
@@ -822,10 +1296,11 @@ export function fourStateCounts(rows: Stock[], conds: CondState): FourStateCount
   const counts: FourStateCounts = {
     pass: 0, fail: 0, unknown: 0, na: 0, denominator: rows.length,
   };
-  const entries = sortedCondEntries(conds);
   for (const s of rows) {
-    const state = evaluateAnd(entries.map(([id, e]) => ({
-      state: evalCondDetail(s, id, e.value).state, required: true,
+    // Same grouped why-matched states the drawer shows, so counts,
+    // drawer and result list can never disagree.
+    const state = evaluateAnd(whyMatched(s, conds).map((d) => ({
+      state: d.state, required: true,
     })));
     counts[state] += 1;
   }
@@ -855,6 +1330,69 @@ export const PRESETS: Preset[] = [
   { id: "preset-tech", name: "科技高流動動能", desc: "資訊科技 ＋ 成交額 ≥500M ＋ RS ≥ 75 ＋ 量比 ≥1.2×",
     conds: { sector: ["Information Technology"], dollar_vol: 500, rs_rating: 75, vol_ratio: 1.2 } },
 ];
+
+// ---- Overview shortcut tiles: ONE definition per tile. The tile count
+// shown on 總覽 and the conditions injected on tap both come from this
+// table (count = evalConds over the normalized conds), so the two can
+// never diverge — including latent cases the current snapshot does not
+// exercise (VCP "weak" state, pivot distance exactly 0, CUP with zero
+// hits). Injection still UNION-merges into existing conditions.
+export type OverviewShortcut =
+  | "minervini" | "canSlim" | "vcp" | "cup" | "nearPivot" | "cross"
+  | "patternActive";
+export const OVERVIEW_SHORTCUTS: Record<
+  OverviewShortcut,
+  { name: string; conds: Record<string, CondValue> }
+> = {
+  minervini: {
+    name: "總覽捷徑：趨勢模版 Minervini 8/8",
+    conds: { min_passed: 8 },
+  },
+  canSlim: {
+    name: "總覽捷徑：CAN SLIM 完整通過",
+    conds: { can_group: ["完整通過"] },
+  },
+  vcp: {
+    name: "總覽捷徑：波動收縮 VCP",
+    conds: {
+      pat_type: ["VCP"],
+      pat_state: ["candidate", "weak_breakout", "confirmed_breakout"],
+    },
+  },
+  cup: {
+    name: "總覽捷徑：杯柄型態候選",
+    conds: { pat_type: ["CUP"], pat_state: ["candidate"] },
+  },
+  nearPivot: {
+    name: "總覽捷徑：接近樞紐（距50日樞紐 −3%~0%）",
+    conds: { pivot_dist50: [-3, 0] },
+  },
+  cross: {
+    name: "總覽捷徑：Minervini＋C/A/L 交叉",
+    conds: { min_passed: 8, can_C: "pass", can_A: "pass", can_L: "pass" },
+  },
+  patternActive: {
+    name: "總覽捷徑：形態候選／突破",
+    conds: { pat_state: ["candidate", "weak_breakout", "confirmed_breakout"] },
+  },
+};
+/** Tile count = exactly what tapping the tile injects (standalone,
+ *  before UNION-merge with any conditions already set). */
+export function overviewShortcutCount(
+  rows: Stock[],
+  kind: OverviewShortcut,
+): number {
+  const { conds } = normalizeConds(OVERVIEW_SHORTCUTS[kind].conds);
+  return evalConds(
+    rows,
+    Object.fromEntries(
+      Object.entries(conds).map(([id, value]) => [
+        id,
+        { value, source: "shortcut-overview" },
+      ]),
+    ),
+  ).length;
+}
 
 export type RevokeOutcome =
   | "restored" | "removed"
@@ -902,8 +1440,9 @@ export function injectConds(
   conds: CondState,
   plain: Record<string, CondValue>,
   source: { id: string; name: string },
+  absent?: AbsentMap,
 ): { next: CondState; record: ApplyRecord } {
-  const { conds: normalized, dropped } = normalizeConds(plain);
+  const { conds: normalized, dropped } = normalizeConds(plain, absent);
   const operationId = newOperationId("apply");
   const next: CondState = { ...conds };
   const record: ApplyRecord = {
@@ -933,9 +1472,10 @@ export function injectConds(
   return { next, record };
 }
 export function applyPreset(
-  conds: CondState, preset: Preset,
+  conds: CondState, preset: Preset, absent?: AbsentMap,
 ): { next: CondState; record: ApplyRecord } {
-  return injectConds(conds, preset.conds, { id: preset.id, name: preset.name });
+  return injectConds(
+    conds, preset.conds, { id: preset.id, name: preset.name }, absent);
 }
 
 /**
@@ -1007,8 +1547,10 @@ export type PresetState = "none" | "applied" | "matching" | "partial" | "modifie
  * matching without provenance, 部分被覆蓋/已修改 describe provenance that
  * no longer fully matches. Derived from state, never stored.
  */
-export function presetState(conds: CondState, preset: Preset): PresetState {
-  const { conds: want } = normalizeConds(preset.conds);
+export function presetState(
+  conds: CondState, preset: Preset, absent?: AbsentMap,
+): PresetState {
+  const { conds: want } = normalizeConds(preset.conds, absent);
   const ids = Object.keys(want);
   if (ids.length === 0) return "none";
   const matches = (id: string) => {
@@ -1097,6 +1639,9 @@ export function ScreenerPanel({
   const [importNote, setImportNote] = useState("");
   const [pendingImport, setPendingImport] = useState<ImportReview | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  // Runtime absent options from the actual rows (phantom-option
+  // protection): overrides static lists everywhere below.
+  const absent = useMemo(() => runtimeAbsentOptions(rows), [rows]);
 
   useEffect(() => {
     try { localStorage.setItem(LS_KEY, JSON.stringify(saved)); } catch { /* full/blocked */ }
@@ -1116,7 +1661,7 @@ export function ScreenerPanel({
   }, [toastOp, toastClean]);
 
   const apply = (preset: Preset) => {
-    const { next, record } = applyPreset(conds, preset);
+    const { next, record } = applyPreset(conds, preset, absent);
     onConds(next);
     onHistory([record, ...history].slice(0, 10));
     setDismissedOp(null);
@@ -1137,7 +1682,7 @@ export function ScreenerPanel({
 
   const setManual = (id: string, value: CondValue) => {
     const def = COND_BY_ID.get(id);
-    const normalized = def ? normalizeValue(def, value).value : null;
+    const normalized = def ? normalizeValue(def, value, absent).value : null;
     if (normalized === null) return;
     onConds({
       ...conds,
@@ -1160,7 +1705,7 @@ export function ScreenerPanel({
     if (saved.length >= LS_CAP) { setSaveError(`已達上限 ${LS_CAP} 個，請先刪除舊策略。`); return; }
     const plain: Record<string, CondValue> = {};
     for (const [id, e] of sortedCondEntries(conds)) plain[id] = e.value;
-    const { conds: clean, dropped } = normalizeConds(plain);
+    const { conds: clean, dropped } = normalizeConds(plain, absent);
     if (dropped.length > 0 || Object.keys(clean).length === 0) {
       setSaveError(`有條件未能儲存：${dropped.map((d) => d.reason).join("；")}`);
       return;
@@ -1174,7 +1719,7 @@ export function ScreenerPanel({
     const deterministic = saved.map((x) => ({
       id: x.id, name: x.name,
       conds: Object.fromEntries(
-        Object.entries(normalizeConds(x.conds).conds)),
+        Object.entries(normalizeConds(x.conds, absent).conds)),
     }));
     const url = URL.createObjectURL(new Blob(
       [JSON.stringify(deterministic, null, 2)], { type: "application/json" }));
@@ -1206,7 +1751,7 @@ export function ScreenerPanel({
           return;
         }
         const { conds: clean, dropped } =
-          normalizeConds(o["conds"] as Record<string, unknown>);
+          normalizeConds(o["conds"] as Record<string, unknown>, absent);
         if (Object.keys(clean).length === 0) {
           invalid.push({
             name,
@@ -1338,8 +1883,8 @@ export function ScreenerPanel({
   };
 
   const presetCard = (preset: Preset, deletable: boolean) => {
-    const state = presetState(conds, preset);
-    const { conds: normalized } = normalizeConds(preset.conds);
+    const state = presetState(conds, preset, absent);
+    const { conds: normalized } = normalizeConds(preset.conds, absent);
     const hits = evalConds(rows, Object.fromEntries(
       Object.entries(normalized).map(([id, value]) => [id, { value, source: preset.id }]),
     )).length;
@@ -1542,20 +2087,19 @@ export function ScreenerPanel({
       )}
 
       {pickerOpen && (
-        <ConditionPicker conds={conds}
+        <ConditionPicker conds={conds} absent={absent}
           onClose={() => setPickerOpen(false)}
           onPick={(id) => { setPickerOpen(false); setEditing(id); }} />
       )}
       {editing && COND_BY_ID.get(editing) && (
         <AttributeSheet def={COND_BY_ID.get(editing) as CondDef} rows={rows}
-          conds={conds}
+          conds={conds} absent={absent}
           onClose={() => setEditing(null)}
           onApply={(v) => { setManual(editing, v); setEditing(null); }}
           onRemove={conds[editing] ? () => { removeCond(editing); setEditing(null); } : undefined} />
       )}
       {saveOpen && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-label="儲存策略">
-          <div className="absolute inset-0 bg-black/35" onClick={() => setSaveOpen(false)} />
+        <Modal label="儲存策略" onClose={() => setSaveOpen(false)}>
           <div className="absolute inset-x-4 bottom-6 mx-auto max-w-md rounded-2xl bg-white p-4 pb-safe shadow-2xl sm:bottom-auto sm:top-1/3">
             <h3 className="font-extrabold">儲存策略</h3>
             <p className="mt-1 text-[12.5px] text-[var(--dim)]">
@@ -1572,11 +2116,10 @@ export function ScreenerPanel({
                 className="flex-[2] rounded-full bg-[var(--accent)] font-extrabold text-white">儲存</button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
       {pendingImport && importPlanNow && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-label="匯入策略審核">
-          <div className="absolute inset-0 bg-black/35" onClick={() => resolveImport("cancel")} />
+        <Modal label="匯入策略審核" onClose={() => resolveImport("cancel")}>
           <div className="absolute inset-x-4 bottom-6 mx-auto max-h-[85dvh] max-w-md overflow-y-auto rounded-2xl bg-white p-4 pb-safe shadow-2xl sm:bottom-auto sm:top-1/4">
             <h3 className="font-extrabold">匯入審核</h3>
             <p className="mt-1 text-[13px] leading-relaxed text-[var(--dim)]">
@@ -1626,7 +2169,7 @@ export function ScreenerPanel({
               </button>
             </div>
           </div>
-        </div>
+        </Modal>
       )}
       {toast && (
         <div className="fixed inset-x-0 bottom-0 z-50 px-3 pb-safe" role="alert"
@@ -1641,9 +2184,10 @@ export function ScreenerPanel({
 }
 
 function ConditionPicker({
-  conds, onClose, onPick,
+  conds, absent, onClose, onPick,
 }: {
   conds: CondState;
+  absent: AbsentMap;
   onClose: () => void;
   onPick: (id: string) => void;
 }) {
@@ -1652,8 +2196,11 @@ function ConditionPicker({
   const q = query.trim().toLowerCase();
   const list = COND_DEFS.filter((d) =>
     q ? `${d.label} ${d.cat}`.toLowerCase().includes(q) : d.cat === cat);
+  const dialogRef = useDialog<HTMLDivElement>(onClose);
   return (
-    <div className="fixed inset-0 z-50 bg-[var(--bg)]" role="dialog" aria-label="選擇條件">
+    <div ref={dialogRef} tabIndex={-1}
+      className="fixed inset-0 z-50 bg-[var(--bg)] outline-none"
+      role="dialog" aria-modal="true" aria-label="選擇條件">
       <div className="mx-auto flex h-full max-w-2xl flex-col px-4 pb-safe pt-safe">
         <div className="flex items-center gap-2 py-3">
           <button type="button" aria-label="返回" onClick={onClose}
@@ -1694,9 +2241,15 @@ function ConditionPicker({
                 className="flex w-full items-center gap-2 px-4 py-3 text-left disabled:opacity-50">
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-semibold">{d.label}</span>
-                  {(d.hint || !d.available) && (
+                  {(d.hint || !d.available ||
+                    (effectiveAbsent(d, absent)?.length ?? 0) > 0) && (
                     <span className="block truncate text-[12px] text-[var(--faint)]">
-                      {d.available ? d.hint : `本次快照未匯出 · ${d.hint ?? ""}`}
+                      {d.available
+                        ? [d.hint,
+                           (effectiveAbsent(d, absent)?.length ?? 0) > 0
+                             ? `${effectiveAbsent(d, absent)?.length} 項本次未出現`
+                             : ""].filter(Boolean).join(" · ")
+                        : `本次快照未匯出 · ${d.hint ?? ""}`}
                     </span>
                   )}
                 </span>
@@ -1720,29 +2273,33 @@ function ConditionPicker({
 }
 
 function AttributeSheet({
-  def, rows, conds, onClose, onApply, onRemove,
+  def, rows, conds, absent, onClose, onApply, onRemove,
 }: {
   def: CondDef;
   rows: Stock[];
   conds: CondState;
+  absent: AbsentMap;
   onClose: () => void;
   onApply: (v: CondValue) => void;
   onRemove?: () => void;
 }) {
   const [value, setValue] = useState<CondValue>(
-    normalizeValue(def, conds[def.id]?.value ?? def.def).value ?? def.def);
+    normalizeValue(def, conds[def.id]?.value ?? def.def, absent).value ?? def.def);
   // Preview runs the same normalized value through the same evaluator as
   // the result list, so the two counts can never diverge.
   const preview = useMemo(
-    () => previewCount(rows, conds, def.id, value),
-    [rows, conds, def.id, value],
+    () => previewCount(rows, conds, def.id, value, absent),
+    [rows, conds, def.id, value, absent],
   );
   const numVal = typeof value === "number" ? value : 0;
   const rangeVal: [number, number] = Array.isArray(value) && typeof value[0] === "number"
     ? (value as [number, number]) : [def.min ?? 0, def.max ?? 0];
   const multiVal = Array.isArray(value) ? (value as string[]) : [];
+  const dialogRef = useDialog<HTMLDivElement>(onClose);
   return (
-    <div className="fixed inset-0 z-50" role="dialog" aria-label={`設定條件 ${def.label}`}>
+    <div ref={dialogRef} tabIndex={-1}
+      className="fixed inset-0 z-50 outline-none"
+      role="dialog" aria-modal="true" aria-label={`設定條件 ${def.label}`}>
       <div className="absolute inset-0 bg-black/35" onClick={onClose} />
       <div className="absolute inset-x-0 bottom-0 mx-auto max-h-[88dvh] max-w-xl overflow-y-auto rounded-t-3xl bg-white p-4 pb-safe shadow-2xl">
         <div className="flex items-start justify-between gap-3">
@@ -1808,12 +2365,12 @@ function AttributeSheet({
         {(def.kind === "multi" || def.kind === "tri") && (
           <div className="mt-4 flex flex-wrap gap-1.5" role="group" aria-label={`${def.label} 選項`}>
             {(def.options ?? []).map(([key, label]) => {
-              const absent = def.absentOptions?.includes(key) ?? false;
+              const isAbsent = effectiveAbsent(def, absent)?.includes(key) ?? false;
               const disabledReason = def.disabledOptions?.[key];
               const active = def.kind === "tri" ? value === key : multiVal.includes(key);
               return (
-                <button key={key} type="button" disabled={absent || !!disabledReason}
-                  aria-label={`${def.label}：${label}${absent ? "，本次快照未出現" : disabledReason ? `，不可選：${disabledReason}` : ""}`}
+                <button key={key} type="button" disabled={isAbsent || !!disabledReason}
+                  aria-label={`${def.label}：${label}${isAbsent ? "，本次快照未出現" : disabledReason ? `，不可選：${disabledReason}` : ""}`}
                   aria-pressed={active}
                   onClick={() => {
                     if (def.kind === "tri") setValue(key);
@@ -1824,7 +2381,7 @@ function AttributeSheet({
                   className={`min-h-9 rounded-full px-3.5 text-[13px] font-bold disabled:opacity-45 ${
                     active ? "bg-[var(--accent)] text-white"
                       : "border border-[var(--border)] bg-white text-[var(--dim)]"}`}>
-                  {label}{absent ? " · 未出現" : disabledReason ? " · 不可選" : ""}
+                  {label}{isAbsent ? " · 未出現" : disabledReason ? " · 不可選" : ""}
                 </button>
               );
             })}
@@ -1833,7 +2390,7 @@ function AttributeSheet({
                 {Object.values(def.disabledOptions).join("；")}
               </p>
             )}
-            {(def.absentOptions?.length ?? 0) > 0 && (
+            {(effectiveAbsent(def, absent)?.length ?? 0) > 0 && (
               <p className="w-full text-[12.5px] text-[var(--dim)]">
                 「未出現」= 偵測器有此選項，但本次快照無任何股票命中；與欄位「未匯出」不同。
               </p>
@@ -1859,9 +2416,9 @@ function AttributeSheet({
           </button>
           <button type="button" aria-label={`套用條件 ${def.label}`}
             disabled={(def.kind === "multi" && multiVal.length === 0) ||
-              normalizeValue(def, value).value === null}
+              normalizeValue(def, value, absent).value === null}
             onClick={() => {
-              const normalized = normalizeValue(def, value).value;
+              const normalized = normalizeValue(def, value, absent).value;
               if (normalized !== null) onApply(normalized);
             }}
             className="flex-[2] rounded-full bg-[var(--accent)] font-extrabold text-white disabled:opacity-40">

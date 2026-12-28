@@ -8,7 +8,7 @@
 // SHADOW / DIAGNOSTIC ONLY: neither result gates CAN SLIM I, changes
 // any screener row badge, preset, CSV/export field or live count, or
 // infers a manager mandate. Official I remains the enforced I v1
-// outcome (ledger pass 92 / fail 423 / unknown 3), unchanged.
+// outcome (ledger counts in sec13f.ts I_SHADOW_SUMMARY), unchanged.
 //
 // 1) Conflict audit checkpoint: 30-case blinded batch from the frozen
 // 120-case frame, labelled by two blinded AGENT reviewers (R1/R2) —

@@ -41,6 +41,7 @@
 // embedded yet, so both stay null. Field name iShadow is kept for
 // payload compatibility; mode is "enforced".
 import sec13fData from "./institutional-data.json";
+import { evaluateI, I_MIN_MANAGERS } from "./canslim";
 
 export type IShadowOutcome = "pass" | "fail" | "unknown" | "not_applicable";
 
@@ -117,16 +118,11 @@ const DATA = sec13fData as unknown as {
 };
 
 const I_SHADOW_VERSION = "i.public_13f_broadening.v1";
-const I_MIN_MANAGERS = 20;
 const COHORT_RESOLVED = DATA.marketWide.comparablePanelManagers;
 const COHORT_REFERENCE = Math.max(
   DATA.marketWide.managersReported,
   DATA.marketWide.priorManagersReported,
 );
-
-function requiredGain(h0: number): number {
-  return Math.max(5, Math.ceil((h0 * 5) / 100));
-}
 
 function iShadowFor(row: Sec13fRow | undefined): IShadowEvidence {
   const base = {
@@ -154,39 +150,32 @@ function iShadowFor(row: Sec13fRow | undefined): IShadowEvidence {
   }
   const h0 = row.panelManagers2026Q2;
   const h1 = row.panelManagers2026Q3;
-  const delta = h1 - h0;
-  const gain = requiredGain(h0);
-  // Aggregate-ledger artifact gate: quarantined rows and CUSIP-change
-  // rows (OKE) are unknown, never coerced to pass/fail. The cohort
-  // gate (>=95%) is satisfied pool-wide for this quarter pair
-  // (8,794/8,962 = 98.13%); if a future pair fell below it, every
-  // outcome here must become unknown instead.
-  if (row.status === "quarantined" || row.cusipChanged) {
-    return {
-      ...base,
-      outcome: "unknown",
-      reason: "possible_corporate_action_artifact",
-      h0,
-      h1,
-      // XOM's raw delta is the artifact itself, so it stays suppressed;
-      // OKE's cross-mapped descriptive delta is kept as evidence only.
-      delta: row.status === "quarantined" ? null : delta,
-      requiredGain: gain,
-    };
-  }
-  const passed = h1 >= I_MIN_MANAGERS && delta >= gain;
-  return {
-    ...base,
-    outcome: passed ? "pass" : "fail",
-    reason: passed
-      ? null
-      : h1 < I_MIN_MANAGERS
-        ? "below_min_managers"
-        : "broadening_below_threshold",
+  // Gate order mirrors engine institutional.evaluate_i (canslim.ts):
+  // artifact/quarantine evidence -> unknown, then the cohort >=95%
+  // gate -> unknown, only then the broadening thresholds. The cohort
+  // gate is enforced here, not just displayed: a future quarter pair
+  // below 95% resolution makes every outcome unknown.
+  const artifact =
+    row.status === "quarantined" || row.cusipChanged
+      ? "possible_corporate_action_artifact"
+      : null;
+  const result = evaluateI({
     h0,
     h1,
-    delta,
-    requiredGain: gain,
+    cohortResolved: COHORT_RESOLVED,
+    cohortReference: COHORT_REFERENCE,
+    evidenceReason: artifact,
+  });
+  return {
+    ...base,
+    outcome: result.outcome,
+    reason: result.reason,
+    h0,
+    h1,
+    // XOM's raw delta is the artifact itself, so it stays suppressed;
+    // OKE's cross-mapped descriptive delta is kept as evidence only.
+    delta: row.status === "quarantined" ? null : result.delta,
+    requiredGain: result.requiredGain,
   };
 }
 

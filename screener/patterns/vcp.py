@@ -83,12 +83,18 @@ def breakout_state(df, setup, min_vol_ratio=1.4, extended_pct=5.0):
         out["state"] = "invalidated"
         return out
     # First close above pivot strictly after pivot confirmation bar.
+    # Invalidation is monotonic pre-trigger too: closing through
+    # invalidation before any trigger kills the setup even if price
+    # later recovers through the pivot (previously the loop just
+    # stopped scanning and the recovered close read candidate /
+    # extended, resurrecting a dead setup).
     trig = None
     for i in range(setup["pivot_confirm_idx"] + 1, len(df)):
+        if float(df["close"].iloc[i]) <= inv:
+            out["state"] = "invalidated"
+            return out
         if float(df["close"].iloc[i]) > pivot:
             trig = i
-            break
-        if float(df["close"].iloc[i]) <= inv:
             break
     if trig is None:
         dist = (close / pivot - 1) * 100

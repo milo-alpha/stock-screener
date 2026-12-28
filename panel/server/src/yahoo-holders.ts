@@ -11,9 +11,10 @@
 // returns nothing usable, callers fall back to unknown — never to
 // invented holders.
 //
-// quoteSummary requires a crumb + cookie session: GET fc.yahoo.com to
-// collect cookies, then /v1/test/getcrumb. The session is cached in
-// module state and re-established once on a 401/403 (crumb expiry).
+// The panel never fetches Yahoo holders itself (scheduler-only in the
+// engine; getHolders is cache-only). Only the payload parser remains,
+// for validating scheduler-produced cache rows; the old UI fetch path
+// (crumb session + fetchHolders) was removed as dead code.
 
 export interface InstitutionHolder {
   organization: string;
@@ -44,9 +45,6 @@ export interface HoldersData {
   breakdown: HoldersBreakdown | null;
   institutions: InstitutionHolder[];
 }
-
-const UA =
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 MuseStockScreener/0.1";
 
 function rawNum(v: unknown): number | null {
   if (v && typeof v === "object") {
@@ -131,71 +129,4 @@ export function parseHolders(body: unknown): HoldersData | null {
     breakdown: hasBreakdown ? breakdown : null,
     institutions,
   };
-}
-
-interface YahooSession {
-  cookie: string;
-  crumb: string;
-}
-
-let session: YahooSession | null = null;
-
-async function newSession(): Promise<YahooSession> {
-  const fc = await fetch("https://fc.yahoo.com", {
-    headers: { "User-Agent": UA },
-    signal: AbortSignal.timeout(15000),
-  });
-  const setCookies =
-    typeof fc.headers.getSetCookie === "function"
-      ? fc.headers.getSetCookie()
-      : [fc.headers.get("set-cookie") ?? ""];
-  const cookie = setCookies
-    .map((c) => c.split(";")[0]?.trim() ?? "")
-    .filter(Boolean)
-    .join("; ");
-  if (!cookie) throw new Error("Yahoo 無回傳 session cookie");
-  const crumbRes = await fetch(
-    "https://query1.finance.yahoo.com/v1/test/getcrumb",
-    {
-      headers: { "User-Agent": UA, Cookie: cookie },
-      signal: AbortSignal.timeout(15000),
-    },
-  );
-  if (!crumbRes.ok) throw new Error(`Yahoo crumb HTTP ${crumbRes.status}`);
-  const crumb = (await crumbRes.text()).trim();
-  if (!crumb || crumb.length > 64 || crumb.includes("<")) {
-    throw new Error("Yahoo crumb 回應異常");
-  }
-  return { cookie, crumb };
-}
-
-async function quoteSummary(
-  symbol: string,
-  s: YahooSession,
-): Promise<Response> {
-  const url =
-    `https://query1.finance.yahoo.com/v10/finance/quoteSummary/${encodeURIComponent(symbol)}` +
-    `?modules=institutionOwnership,majorHoldersBreakdown&crumb=${encodeURIComponent(s.crumb)}`;
-  return fetch(url, {
-    headers: { "User-Agent": UA, Cookie: s.cookie },
-    signal: AbortSignal.timeout(15000),
-  });
-}
-
-/**
- * Fetch holders for one symbol. Throws on transport/HTTP failure or an
- * unusable payload; the caller decides the unknown fallback.
- */
-export async function fetchHolders(symbol: string): Promise<HoldersData> {
-  if (!session) session = await newSession();
-  let res = await quoteSummary(symbol, session);
-  if (res.status === 401 || res.status === 403) {
-    // Crumb/cookie expired: re-establish the session once and retry.
-    session = await newSession();
-    res = await quoteSummary(symbol, session);
-  }
-  if (!res.ok) throw new Error(`Yahoo holders HTTP ${res.status}`);
-  const data = parseHolders(await res.json());
-  if (!data) throw new Error("Yahoo holders 回應無可用持有人數據");
-  return data;
 }

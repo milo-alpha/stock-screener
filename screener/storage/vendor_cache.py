@@ -29,11 +29,31 @@ class VendorCache:
                   now + soft, now + hard)
 
     def put_negative(self, provider, dataset, symbol, status):
+        """Cache a semantic negative; never destroys last-good.
+
+        If an 'ok' row is still within its hard TTL the negative is
+        dropped (returns False): a later empty/unsupported answer
+        must not erase servable data. An expired ok row may be
+        replaced. Returns True iff the negative was stored.
+        """
         assert status in ("confirmed_empty", "unsupported")
         ttl = EMPTY_TTL if status == "confirmed_empty" else UNSUPPORTED_TTL
         now = self.clock()
-        self._put(provider, dataset, symbol, status, None, None,
-                  now + ttl, now + ttl)
+        cur = self.conn.execute(
+            "INSERT INTO vendor_cache VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(cache_key) DO UPDATE SET "
+            "status=excluded.status, payload_json=excluded.payload_json, "
+            "report_date=excluded.report_date, "
+            "fetched_at=excluded.fetched_at, "
+            "soft_expires_at=excluded.soft_expires_at, "
+            "hard_expires_at=excluded.hard_expires_at, "
+            "updated_at=excluded.updated_at "
+            "WHERE vendor_cache.status<>'ok' "
+            "OR vendor_cache.hard_expires_at<=excluded.fetched_at",
+            (self.key(provider, dataset, symbol), provider, dataset,
+             symbol.upper(), status, None, None, now,
+             now + ttl, now + ttl, now))
+        return cur.rowcount == 1
 
     def _put(self, provider, dataset, symbol, status, payload, report_date,
              soft_exp, hard_exp):

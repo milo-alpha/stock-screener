@@ -505,17 +505,18 @@ class PinnedFeatureEngine:
                         "key": KEY_13F, "outcome": f13["outcome"],
                         "panelDelta": f13["value"],
                         "reason": f13["reason"]}}
-                if enforced and isinstance(row.get("can_slim"), dict):
-                    cs = row["can_slim"]
-                    if isinstance(cs.get("rules"), dict):
-                        cs["rules"]["I"] = fi["outcome"]
-                    if isinstance(cs.get("rule_reasons"), dict):
-                        if fi["reason"]:
-                            cs["rule_reasons"]["I"] = fi["reason"]
-                        else:
-                            cs["rule_reasons"].pop("I", None)
-                    if isinstance(cs.get("rules"), dict):
-                        cs.update(_rules.relabel_can_slim(cs["rules"]))
+                if isinstance(row.get("can_slim"), dict):
+                    # Engine emits the FINAL I/status/label/group
+                    # (canonical rules.apply_i_outcome); consumers
+                    # render it, never re-derive the gate. Shadow/
+                    # off final I is unknown/non-blocking, labelled
+                    # by mode -- the shadow outcome stays evidence.
+                    _rules.apply_i_outcome(
+                        row["can_slim"],
+                        fi["outcome"] if enforced else UNKNOWN,
+                        fi["reason"] if enforced
+                        else "i_v1_shadow_not_promoted")
+                    row["can_slim"]["iMode"] = self.config.i_mode
         return {"featureSetId": set_id, "summary": summary}
 
     def bind_release(self, release_id, feature_set_id):

@@ -1,11 +1,20 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import {
-ScreenerPanel, COND_BY_ID, COND_STATE4_ZH, evalConds, fourStateCounts,
-injectConds, sortedCondEntries,
-whyMatched, type ApplyRecord, type CondState, type CondState4, type CondValue,
+ScreenerPanel, COND_BY_ID, COND_STATE4_ZH, OVERVIEW_SHORTCUTS, SECTOR_ZH,
+evalConds, fourStateCounts, injectConds, overviewShortcutCount,
+runtimeAbsentOptions,
+sortedCondEntries, whyMatched, type ApplyRecord, type CondState,
+type CondState4, type OverviewShortcut,
 } from "./screener";
+import { InfoButton, Modal } from "./dialog";
+import { csvRow } from "./csv";
 import { PatternScanCard, PatternRrSection, rrSummaryText } from "./pattern-scan";
 
 type Scan = ApiResponse<typeof api, "getScan">;
@@ -15,6 +24,8 @@ type Stock = Scan["results"][number];
 type Live = ApiResponse<typeof api, "getLive">["live"];
 type LiveMovers = NonNullable<Live>["movers"];
 type Volatility = ApiResponse<typeof api, "getLive">["volatility"];
+/** I v1 pass/fail/unknown counts (ledger from meta, pool derived). */
+type ICounts = { pass: number; fail: number; unknown: number };
 
 function fmtVolume(v: number | null | undefined): string {
   if (v === null || v === undefined) return "—";
@@ -33,7 +44,37 @@ function fmtRefreshedAt(iso: string): string {
     hour12: false,
   });
 }
-type RuleStatus = "pass" | "fail" | "unknown";
+type MoverListKey = "gainers" | "losers" | "volume";
+/** Per-list success time: a partial refresh must not lend a fresh
+ *  timestamp to a retained list. Legacy stored payloads without
+ *  fetchedAtByList fall back to the single fetchedAt for lists they
+ *  actually carry; an empty never-fetched list stays null. */
+function moverListFetchedAt(
+  movers: LiveMovers,
+  key: MoverListKey,
+): string | null {
+  if (!movers) return null;
+  return (
+    movers.fetchedAtByList?.[key] ??
+    (movers[key].length > 0 ? movers.fetchedAt : null)
+  );
+}
+function moverListNote(movers: LiveMovers, key: MoverListKey): string | null {
+  if (!movers) return null;
+  const at = moverListFetchedAt(movers, key);
+  return at
+    ? `即時全市場 Yahoo · 呢個榜刷新 ${fmtRefreshedAt(at)}`
+    : "呢個全市場榜尚未成功刷新（無舊值），撳頂部刷新掣再試";
+}
+function moverTimesSummary(movers: LiveMovers): string {
+  if (!movers) return "";
+  const part = (key: MoverListKey, label: string) => {
+    const at = moverListFetchedAt(movers, key);
+    return `${label} ${at ? fmtRefreshedAt(at) : "未刷新"}`;
+  };
+  return `${part("gainers", "升幅")} · ${part("losers", "跌幅")} · ${part("volume", "成交量")}`;
+}
+type RuleStatus = "pass" | "fail" | "unknown" | "not_applicable";
 type Tab = "overview" | "movers" | "screen" | "watch";
 // Top 10 categories in 異動監測： mover lists + the rankings moved
 // from 總覽 (RS / nearest pivot / volume ratio / sector median RS).
@@ -53,70 +94,19 @@ type MoverCategory =
   | "volumeRatio"
   | "sectorRs";
 
+// Search + sort only: every actual filter condition lives in the
+// custom-condition state (conds); overview tiles inject conditions
+// from OVERVIEW_SHORTCUTS in screener.tsx.
 interface FilterState {
-  strategies: string[];
-  combine: "ALL" | "ANY";
-  minRs: string;
-  group: string;
-  sector: string;
-  index: string;
   search: string;
   sort: string;
-  nearPivot: boolean;
-  cross: boolean;
-  patternOnly: boolean;
-  // Scenario pill 形態候選: VCP/cup candidate-or-breakout OR chart
-  // primary candidate. Separate tags, never merged into a score.
-  patternCandidate: boolean;
-  patternKind: string;
-  candleDir: string;
-  candleMinStrength: string;
-  chartType: string;
-  chartStatus: string;
 }
 
 const DEFAULT_FILTER: FilterState = {
-  strategies: [],
-  combine: "ALL",
-  minRs: "",
-  group: "",
-  sector: "",
-  index: "",
   search: "",
   sort: "rs-desc",
-  nearPivot: false,
-  cross: false,
-  patternOnly: false,
-  patternCandidate: false,
-  patternKind: "",
-  candleDir: "",
-  candleMinStrength: "",
-  chartType: "",
-  chartStatus: "",
 };
 
-const SECTOR_ZH: Record<string, string> = {
-  "Information Technology": "資訊科技",
-  "Health Care": "醫療保健",
-  Financials: "金融",
-  "Consumer Discretionary": "非必需消費",
-  "Communication Services": "通訊服務",
-  Industrials: "工業",
-  "Consumer Staples": "必需消費",
-  Energy: "能源",
-  Utilities: "公用事業",
-  "Real Estate": "房地產",
-  Materials: "原材料",
-};
-
-// Index membership: pool is the deduped union SPX 503 ∪ NDX 101 ∪ DJI 30
-// = 518; memberships overlap (e.g. AAPL is in all three).
-const INDEX_OPTIONS: [string, string, string][] = [
-  ["", "全部", "全部指數成分"],
-  ["SPX", "SPX 標普500", "S&P 500 標普500"],
-  ["NDX", "NDX 納指100", "NASDAQ-100 納指100"],
-  ["DJI", "DJI 道指30", "Dow Jones 道瓊斯30"],
-];
 const INDEX_ZH: Record<string, string> = {
   SPX: "標普500",
   NDX: "納指100",
@@ -233,19 +223,6 @@ function change20(s: Stock): number | null {
   const b = s.spark20[s.spark20.length - 1];
   return a && b && a > 0 ? b / a - 1 : null;
 }
-function isNearPivot(s: Stock): boolean {
-  const d = pivotDist(s);
-  return d !== null && d >= -0.03 && d < 0;
-}
-function isCross(s: Stock): boolean {
-  const r = s.canSlim.rules;
-  return (
-    s.minervini.passed === 8 &&
-    r["C"] === "pass" &&
-    r["A"] === "pass" &&
-    r["L"] === "pass"
-  );
-}
 const PATTERN_ACTIVE = ["candidate", "weak_breakout", "weak", "confirmed_breakout", "confirmed"];
 function isPatternActive(s: Stock): boolean {
   return PATTERN_ACTIVE.includes(s.pat.state);
@@ -296,41 +273,11 @@ const DIRECTION_ZH: Record<string, string> = {
   bearish: "看跌",
   neutral: "中性",
 };
-const CHART_TYPE_OPTIONS: [string, string][] = [
-  ["DOUBLE_BOTTOM", "雙底"],
-  ["DOUBLE_TOP", "雙頂"],
-  ["HEAD_SHOULDERS", "頭肩頂"],
-  ["INVERSE_HEAD_SHOULDERS", "頭肩底"],
-  ["ASCENDING_TRIANGLE", "上升三角形"],
-  ["DESCENDING_TRIANGLE", "下降三角形"],
-  ["SYMMETRIC_TRIANGLE", "對稱三角形"],
-  ["BULL_FLAG", "牛旗"],
-  ["BEAR_FLAG", "熊旗"],
-  ["HIGH_TIGHT_FLAG", "高而緊旗形"],
-  ["RISING_WEDGE", "上升楔形"],
-  ["FALLING_WEDGE", "下降楔形"],
-  ["BROADENING_TOP", "擴散頂"],
-  ["BROADENING_BOTTOM", "擴散底"],
-  ["PIPE_TOP", "管狀頂"],
-  ["PIPE_BOTTOM", "管狀底"],
-  ["ISLAND_REVERSAL_TOP", "島形反轉頂"],
-  ["ISLAND_REVERSAL_BOTTOM", "島形反轉底"],
-  ["CHANNEL", "通道"],
-  ["RECTANGLE", "矩形區間"],
-];
 const TREND_ZH: Record<string, string> = {
   up: "上升",
   down: "下降",
   sideways: "橫行",
   flat: "持平",
-};
-const CHART_STATUS_ZH: Record<string, string> = {
-  candidate: "候選",
-  confirmed: "確認",
-  invalidated: "已失效",
-  similar_not_uptrend: "結構相似・未處上升趨勢",
-  no_setup: "無形態",
-  insufficient_data: "資料不足",
 };
 
 function strongestCandle(s: Stock): CandleSignal | null {
@@ -394,57 +341,14 @@ function pct(n: number | null | undefined, digits = 1): string {
 }
 
 function applyFilter(rows: Stock[], f: FilterState): Stock[] {
-  const minRs = f.minRs.trim() === "" ? null : Number(f.minRs);
   const q = f.search.trim().toLowerCase();
-  const out = rows.filter((s) => {
-    if (f.sector && s.sector !== f.sector) return false;
-    if (f.index && !s.indices.includes(f.index as Stock["indices"][number]))
-      return false;
-    if (f.group && s.canSlim.group !== f.group) return false;
-    if (f.nearPivot && !isNearPivot(s)) return false;
-    if (f.cross && !isCross(s)) return false;
-    if (f.patternOnly && !isPatternActive(s)) return false;
-    if (f.patternCandidate && !isPatternCandidate(s)) return false;
-    if (f.patternKind) {
-      const pat = s.pat.pattern ?? "";
-      if (!isPatternActive(s)) return false;
-      if (f.patternKind === "VCP" && pat !== "VCP") return false;
-      if (f.patternKind === "CUP" && !pat.includes("CUP")) return false;
-    }
-    if (f.candleDir || f.candleMinStrength) {
-      const minStrength = f.candleMinStrength ? Number(f.candleMinStrength) : 1;
-      const hit = s.candle.signals.some(
-        (sig) =>
-          (!f.candleDir || sig.bias === f.candleDir) &&
-          sig.strength >= minStrength,
-      );
-      if (!hit) return false;
-    }
-    if (f.chartType || f.chartStatus) {
-      const p = s.chartPat.primary;
-      if (!p) return false;
-      if (f.chartType && p.pattern !== f.chartType) return false;
-      if (f.chartStatus && p.status !== f.chartStatus) return false;
-    }
-    if (minRs !== null && Number.isFinite(minRs)) {
-      if (!s.rs || s.rs.rating < minRs) return false;
-    }
-    if (q) {
-      const hay =
-        `${s.symbol} ${s.name} ${s.sector} ${SECTOR_ZH[s.sector] ?? ""} ${s.indices.join(" ")} ${s.indices.map((i) => INDEX_ZH[i] ?? "").join(" ")}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (f.strategies.length > 0) {
-      const checks = f.strategies.map((k) =>
-        k === "MINERVINI"
-          ? s.minervini.status === "pass"
-          : s.canSlim.status === "pass",
-      );
-      if (f.combine === "ALL" ? !checks.every(Boolean) : !checks.some(Boolean))
-        return false;
-    }
-    return true;
-  });
+  const out = q
+    ? rows.filter((s) => {
+        const hay =
+          `${s.symbol} ${s.name} ${s.sector} ${SECTOR_ZH[s.sector] ?? ""} ${s.indices.join(" ")} ${s.indices.map((i) => INDEX_ZH[i] ?? "").join(" ")}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : rows;
   const rsVal = (s: Stock) => s.rs?.rating ?? -1;
   const sorted = [...out];
   switch (f.sort) {
@@ -715,8 +619,10 @@ function WeeklyChart({ symbol, bars }: { symbol: string; bars: WeeklyBar[] }) {
 }
 
 function StatusChip({ label, status, display }: { label: string; status: RuleStatus; display?: string }) {
-  const symbol = status === "pass" ? "✓" : status === "fail" ? "✕" : "?";
-  const word = status === "pass" ? "通過" : status === "fail" ? "不符合" : "待補";
+  const symbol = status === "pass" ? "✓" : status === "fail" ? "✕"
+    : status === "not_applicable" ? "—" : "?";
+  const word = status === "pass" ? "通過" : status === "fail" ? "不符合"
+    : status === "not_applicable" ? "不適用" : "待補";
   const cls =
     status === "pass"
       ? "bg-[var(--green-bg)] text-[var(--green)]"
@@ -731,48 +637,6 @@ function StatusChip({ label, status, display }: { label: string; status: RuleSta
     >
       {display ?? label} {symbol}
     </span>
-  );
-}
-
-/** Circled-i button: explanations/remarks live behind it, not on screen. */
-function InfoButton({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button
-        type="button"
-        aria-label={`說明：${title}`}
-        aria-haspopup="dialog"
-        onClick={(e) => {
-          e.stopPropagation();
-          setOpen(true);
-        }}
-        className="relative inline-flex h-6 w-6 min-h-6 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-white align-middle text-[13px] font-bold leading-none text-[var(--dim)] after:absolute after:-inset-2 after:content-['']"
-      >
-        i
-      </button>
-      {open && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-label={title}>
-          <div className="absolute inset-0 bg-black/35" onClick={() => setOpen(false)} />
-          <div className="absolute inset-x-4 bottom-6 mx-auto max-w-md rounded-2xl bg-white p-4 pb-safe shadow-2xl sm:bottom-auto sm:top-1/3">
-            <div className="flex items-start justify-between gap-3">
-              <h3 className="font-extrabold">{title}</h3>
-              <button
-                type="button"
-                aria-label={`關閉說明：${title}`}
-                onClick={() => setOpen(false)}
-                className="min-h-9 min-w-9 shrink-0 rounded-full border border-[var(--border)]"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="mt-2 max-h-[60dvh] space-y-2 overflow-y-auto text-[13.5px] leading-relaxed text-[var(--dim)]">
-              {children}
-            </div>
-          </div>
-        </div>
-      )}
-    </>
   );
 }
 
@@ -857,13 +721,25 @@ export function App() {
       api.setWatchlist(args),
     onMutate: async (args) => {
       await queryClient.cancelQueries({ queryKey: ["watchlist"] });
-      const prev = queryClient.getQueryData<{ symbols: string[] }>(["watchlist"]);
-      queryClient.setQueryData<{ symbols: string[] }>(["watchlist"], (old) => {
+      const prev = queryClient.getQueryData<{
+        symbols: string[];
+        entries: { symbol: string; addedAt: string }[];
+      }>(["watchlist"]);
+      queryClient.setQueryData<{
+        symbols: string[];
+        entries: { symbol: string; addedAt: string }[];
+      }>(["watchlist"], (old) => {
         const symbols = old?.symbols ?? [];
+        const entries = old?.entries ?? [];
         return {
           symbols: args.watched
             ? symbols.includes(args.symbol) ? symbols : [...symbols, args.symbol]
             : symbols.filter((s) => s !== args.symbol),
+          entries: args.watched
+            ? entries.some((e) => e.symbol === args.symbol)
+              ? entries
+              : [...entries, { symbol: args.symbol, addedAt: new Date().toISOString() }]
+            : entries.filter((e) => e.symbol !== args.symbol),
         };
       });
       return { prev };
@@ -879,6 +755,7 @@ export function App() {
   });
 
   const rows = useMemo(() => scan.data?.results ?? [], [scan.data]);
+  const absent = useMemo(() => runtimeAbsentOptions(rows), [rows]);
   const filtered = useMemo(
     () => applyFilter(evalConds(rows, conds), {
       ...DEFAULT_FILTER, search: applied.search, sort: applied.sort,
@@ -894,12 +771,25 @@ export function App() {
   const safePage = Math.min(page, pageCount);
   const pageRows = filtered.slice((safePage - 1) * 25, safePage * 25);
   // Weekly preview charts load lazily for the visible result page only.
+  // Debounced: typing in search / paging quickly must not fire a fetch
+  // per intermediate page; placeholderData keeps the previous page's
+  // charts on screen instead of blanking every card to a spinner.
   const pageSymbols = pageRows.map((s) => s.symbol);
+  const pageSymbolsKey = pageSymbols.join(",");
+  const [debouncedSymbolsKey, setDebouncedSymbolsKey] = useState("");
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedSymbolsKey(pageSymbolsKey), 300);
+    return () => clearTimeout(id);
+  }, [pageSymbolsKey]);
   const weeklyQ = useQuery({
-    queryKey: ["weekly-charts", pageSymbols.join(",")],
-    queryFn: () => api.getWeeklyCharts({ symbols: pageSymbols }),
-    enabled: tab === "screen" && pageSymbols.length > 0,
+    queryKey: ["weekly-charts", debouncedSymbolsKey],
+    queryFn: () =>
+      api.getWeeklyCharts({
+        symbols: debouncedSymbolsKey ? debouncedSymbolsKey.split(",") : [],
+      }),
+    enabled: tab === "screen" && debouncedSymbolsKey.length > 0,
     staleTime: Infinity,
+    placeholderData: keepPreviousData,
   });
   const watchStocks = useMemo(
     () =>
@@ -908,6 +798,23 @@ export function App() {
         .filter((r): r is Stock => Boolean(r)),
     [watchSymbols, rows],
   );
+  // Saved symbols no longer in the scan pool: surfaced in the watch
+  // tab instead of silently vanishing from the count.
+  const watchMissing = useMemo(
+    () => watchSymbols.filter((sym) => !rows.some((r) => r.symbol === sym)),
+    [watchSymbols, rows],
+  );
+  // Current-pool I v1 counts derived from the per-stock outcomes in
+  // this payload (ledger counts come from meta.institutional.iShadow);
+  // every label quoting them reads from here / meta, never literals.
+  const iPool = useMemo(() => {
+    const counts = { pass: 0, fail: 0, unknown: 0 };
+    for (const r of rows) {
+      const o = r.sec13f.iShadow.outcome;
+      if (o === "pass" || o === "fail" || o === "unknown") counts[o] += 1;
+    }
+    return counts;
+  }, [rows]);
   const sectors = useMemo(() => {
     const counts = new Map<string, number>();
     for (const r of rows) counts.set(r.sector, (counts.get(r.sector) ?? 0) + 1);
@@ -916,26 +823,24 @@ export function App() {
   const stats = useMemo(
     () => ({
       total: rows.length,
-      minervini: rows.filter((r) => r.minervini.status === "pass").length,
-      canSlim: rows.filter((r) => r.canSlim.status === "pass").length,
-      near: rows.filter(isNearPivot).length,
-      cross: rows.filter(isCross).length,
+      // Overview tile counts: same condition table the tiles inject
+      // (OVERVIEW_SHORTCUTS), evaluated standalone — parity by
+      // construction, incl. VCP weak / pivot exactly 0 / CUP 0-hit.
+      minervini: overviewShortcutCount(rows, "minervini"),
+      canSlim: overviewShortcutCount(rows, "canSlim"),
+      near: overviewShortcutCount(rows, "nearPivot"),
+      cross: overviewShortcutCount(rows, "cross"),
       vcpCand: rows.filter((r) => r.pat.state === "candidate" && r.pat.pattern === "VCP").length,
-      // Quick-screener tile count matches its filter (candidate + weak +
-      // confirmed breakout) and the engine's vcpCandidates total.
-      vcpActive: rows.filter(
-        (r) => r.pat.pattern === "VCP" &&
-          ["candidate", "weak_breakout", "confirmed_breakout", "confirmed"].includes(r.pat.state),
-      ).length,
+      vcpActive: overviewShortcutCount(rows, "vcp"),
       vcpCandidateSymbols: rows
         .filter((r) => r.pat.state === "candidate" && r.pat.pattern === "VCP")
         .sort((a, b) => (b.rs?.rating ?? -1) - (a.rs?.rating ?? -1))
         .map((r) => r.symbol),
-      cupCand: rows.filter((r) => r.pat.state === "candidate" && (r.pat.pattern ?? "").includes("CUP")).length,
+      cupCand: overviewShortcutCount(rows, "cup"),
       confirmed: rows.filter((r) => ["confirmed_breakout", "confirmed"].includes(r.pat.state)).length,
       weak: rows.filter((r) => ["weak_breakout", "weak"].includes(r.pat.state)).length,
       similar: rows.filter((r) => r.pat.state === "similar_not_uptrend").length,
-      patternActive: rows.filter(isPatternActive).length,
+      patternActive: overviewShortcutCount(rows, "patternActive"),
       noSetup: rows.filter((r) => r.pat.state === "no_setup").length,
       patInsufficient: rows.filter((r) => r.pat.state === "insufficient_data").length,
       candleNames: rows.filter((r) => r.candle.signals.length > 0).length,
@@ -953,71 +858,42 @@ export function App() {
     [rows],
   );
 
-  function legacyToConds(f: FilterState): Record<string, CondValue> {
-    const out: Record<string, CondValue> = {};
-    if (f.strategies.includes("MINERVINI")) out["min_passed"] = 8;
-    if (f.strategies.includes("CAN_SLIM")) out["can_group"] = ["完整通過"];
-    if (f.nearPivot) out["pivot_dist50"] = [-3, 0];
-    if (f.cross) { out["min_passed"] = 8; out["can_C"] = "pass"; out["can_A"] = "pass"; out["can_L"] = "pass"; }
-    if (f.patternOnly) out["pat_state"] = ["candidate", "weak_breakout", "confirmed_breakout"];
-    if (f.patternCandidate) out["chart_status"] = ["candidate"];
-    if (f.patternKind === "VCP") { out["pat_type"] = ["VCP"]; out["pat_state"] = ["candidate", "weak_breakout", "confirmed_breakout"]; }
-    if (f.patternKind === "CUP") out["pat_type"] = ["CUP"];
-    if (f.candleDir) out["candle_bias"] = [f.candleDir];
-    if (f.candleMinStrength) out["candle_strength"] = Number(f.candleMinStrength);
-    if (f.chartType) out["chart_type"] = [f.chartType];
-    if (f.chartStatus) out["chart_status"] = f.chartStatus === "confirmed" ? ["confirmed", "extended"] : [f.chartStatus];
-    if (f.minRs) out["rs_rating"] = Number(f.minRs);
-    if (f.sector) out["sector"] = [f.sector];
-    if (f.index) out["index_member"] = [f.index];
-    if (f.group) out["can_group"] = [f.group];
-    return out;
-  }
-  function shortcutName(f: FilterState): string {
-    if (f.strategies.includes("MINERVINI")) return "總覽捷徑：趨勢模版 Minervini 8/8";
-    if (f.strategies.includes("CAN_SLIM")) return "總覽捷徑：CAN SLIM 完整通過";
-    if (f.patternKind === "VCP") return "總覽捷徑：波動收縮 VCP";
-    if (f.patternKind === "CUP") return "總覽捷徑：杯柄型態";
-    if (f.patternOnly) return "總覽捷徑：形態候選";
-    if (f.cross) return "總覽捷徑：Minervini＋C/A/L 交叉";
-    if (f.nearPivot) return "總覽捷徑：接近樞紐";
-    return "總覽捷徑";
-  }
   // Overview shortcuts UNION-inject like presets: existing/manual
   // conditions are retained, conflicts are last-write-wins and land in
   // Recent Changes with a revoke window. They never replace the set.
-  function applyPresetDirect(next: FilterState) {
+  // The injected conditions are OVERVIEW_SHORTCUTS[kind] — the same
+  // table the tile counts are computed from.
+  function applyShortcut(kind: OverviewShortcut) {
+    const shortcut = OVERVIEW_SHORTCUTS[kind];
     const { next: merged, record } = injectConds(
-      conds, legacyToConds(next),
-      { id: "shortcut-overview", name: shortcutName(next) });
+      conds, shortcut.conds,
+      { id: "shortcut-overview", name: shortcut.name }, absent);
     setConds(merged);
     setHistory([record, ...history].slice(0, 10));
-    setApplied({ ...DEFAULT_FILTER, search: applied.search, sort: next.sort });
+    setApplied({ search: applied.search, sort: applied.sort });
     setPage(1);
     setTab("screen");
-  }
-  function openPreset(next: FilterState) {
-    applyPresetDirect(next);
   }
   function applySector(sector: string) {
     const { next: merged, record } = injectConds(
       conds, { sector: [sector] },
-      { id: "shortcut-sector", name: `行業捷徑：${SECTOR_ZH[sector] ?? sector}` });
+      { id: "shortcut-sector", name: `行業捷徑：${SECTOR_ZH[sector] ?? sector}` },
+      absent);
     setConds(merged);
     setHistory([record, ...history].slice(0, 10));
-    setApplied({ ...DEFAULT_FILTER, search: applied.search });
+    setApplied({ search: applied.search, sort: applied.sort });
     setPage(1);
     setTab("screen");
   }
   function exportCsv() {
     const head =
       "symbol,name,sector,indices,close,rs_rating,rs_percentile,pivot,pivot_dist_pct,change20_pct,volume_ratio_50,day_change_pct,gap_pct,range_pct,recent_8k,latest_8k_date,minervini_passed,pattern,pattern_state,pattern_pivot,pattern_dist_pct,atr14,candle_strongest,candle_bias,candle_strength,candle_bars_ago,candle_short_trend,candle_macro_trend,candle_needs_confirm,chart_pattern,chart_status,chart_neckline,chart_invalidation,chart_dist_pct,chart_target,sr_support_dist_pct,sr_resistance_dist_pct,sr_max_touches,tl_kinds,multiple_top_level,multiple_top_touches,multiple_bottom_level,multiple_bottom_touches,channel_direction,channel_slope_pct_per20,can_slim_C,can_slim_A,can_slim_N,can_slim_S,can_slim_L,can_slim_I,can_slim_M,sec13f_status,sec13f_period_prev,sec13f_period_curr,sec13f_panel_managers_prev,sec13f_panel_managers_curr,sec13f_panel_delta,sec13f_managers_curr,sec13f_cusip_curr,security_id,pinned_broadening,pinned_broadening_delta,pinned_form4,i_v1_outcome,i_v1_reason,i_v1_h0,i_v1_h1,i_v1_delta,i_v1_required_gain,i_v1_cohort_resolved,i_v1_cohort_reference,finviz_url,finviz_compare,rr_best_pattern,rr_best_timeframe,rr_best_status,rr_value,rr_entry,rr_stop,rr_target,rr_unknown_reason";
-    const esc = (v: string | number) => `"${String(v).replaceAll('"', '""')}"`;
+    // Every field escaped (csvRow quotes all + formula guard).
     const lines = filtered.map((s) =>
-      [
+      csvRow([
         s.symbol,
-        esc(s.name),
-        esc(s.sector),
+        s.name,
+        s.sector,
         s.indices.join("|"),
         s.close,
         s.rs?.rating ?? "",
@@ -1053,7 +929,7 @@ export function App() {
         s.structure.sr.support?.distPct ?? "",
         s.structure.sr.resistance?.distPct ?? "",
         s.structure.sr.maxTouches,
-        esc(s.structure.trendlines.map((t) => `${t.kind}:${t.direction}`).join("|")),
+        s.structure.trendlines.map((t) => `${t.kind}:${t.direction}`).join("|"),
         s.structure.multipleTop?.level ?? "",
         s.structure.multipleTop?.touches ?? "",
         s.structure.multipleBottom?.level ?? "",
@@ -1091,11 +967,11 @@ export function App() {
         s.patternScan.bestActive?.stop ?? "",
         s.patternScan.bestActive?.target ?? "",
         s.patternScan.unknownReason ?? "",
-      ].join(","),
+      ]),
     );
     download(
       `stock-screener-${scan.data?.meta.asOf ?? "snapshot"}.csv`,
-      [head, ...lines].join("\n"),
+      [csvRow(head.split(",")), ...lines].join("\n"),
       "text/csv;charset=utf-8",
     );
   }
@@ -1514,6 +1390,33 @@ export function App() {
             {notice}
           </p>
         )}
+        {liveQ.isError && (
+          <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-[var(--red-bg)] px-3 py-2 text-sm text-[var(--red)]">
+            <span>即時刷新狀態載入失敗，情緒／指數／異動榜暫顯示快照值（唔係已刷新）。</span>
+            <button type="button" onClick={() => liveQ.refetch()}
+              className="min-h-8 rounded-full border border-[var(--red)] px-3 font-bold">
+              重試
+            </button>
+          </div>
+        )}
+        {compare.isError && (
+          <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-[var(--red-bg)] px-3 py-2 text-sm text-[var(--red)]">
+            <span>Finviz 比對狀態載入失敗，暫顯示為未比對（已儲存嘅標記未必係咁）。</span>
+            <button type="button" onClick={() => compare.refetch()}
+              className="min-h-8 rounded-full border border-[var(--red)] px-3 font-bold">
+              重試
+            </button>
+          </div>
+        )}
+        {watch.isError && tab !== "watch" && (
+          <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-[var(--red-bg)] px-3 py-2 text-sm text-[var(--red)]">
+            <span>觀察名單載入失敗，名單檔數暫不可信（唔代表名單係空）。</span>
+            <button type="button" onClick={() => watch.refetch()}
+              className="min-h-8 rounded-full border border-[var(--red)] px-3 font-bold">
+              重試
+            </button>
+          </div>
+        )}
         {scan.isPending && <p className="py-16 text-center text-[var(--dim)]">載入掃描快照中…</p>}
         {scan.error && (
           <div className="py-16 text-center">
@@ -1534,7 +1437,7 @@ export function App() {
                   onClick={() => document.getElementById("pattern-scan")?.scrollIntoView({ behavior: "smooth", block: "start" })}
                   className="rounded-xl border border-[var(--accent)] bg-[var(--accent-soft)] px-3 py-2 text-left">
                   <span className="block text-[13.5px] font-extrabold text-[var(--accent)]">形態掃描 ↓</span>
-                  <span className="block text-[12px] text-[var(--dim)]">37 種形態 grid · 日／週／月線 · 撳形態睇股票同 RR，喺呢頁下方</span>
+                  <span className="block text-[12px] text-[var(--dim)]">65 種形態 grid · 日／週／月線 · 撳形態睇股票同 RR，喺呢頁下方</span>
                 </button>
                 <button type="button"
                   aria-label="前往大市波幅卡：VIX9D、VIX、VIX3M 期權隱含波幅"
@@ -1562,7 +1465,7 @@ export function App() {
                   onClick={() => document.getElementById("holders-distribution")?.scrollIntoView({ behavior: "smooth", block: "start" })}
                   className="rounded-xl border border-[var(--accent)] bg-white px-3 py-2 text-left">
                   <span className="block text-[13.5px] font-extrabold text-[var(--accent)]">全市場機構持股報告 ↓</span>
-                  <span className="block text-[12px] text-[var(--dim)]">Python 全市場 13F（25,630 CUSIP）primary；I v1 enforced 通過 92／未通過 423／未知 3（operator 決定，gate 未過）</span>
+                  <span className="block text-[12px] text-[var(--dim)]">Python 全市場 13F（25,630 CUSIP）primary；I v1 enforced 通過 {meta?.institutional.iShadow.pass}／未通過 {meta?.institutional.iShadow.fail}／未知 {meta?.institutional.iShadow.unknown}（operator 決定，gate 未過）</span>
                 </button>
               </div>
             </section>
@@ -1575,10 +1478,13 @@ export function App() {
             <QuickScreenerCard
               meta={meta}
               stats={stats}
-              watchCount={watchSymbols.length}
-              onPreset={applyPresetDirect}
+              watchCount={watchStocks.length}
+              iPoolPass={iPool.pass}
+              onShortcut={applyShortcut}
               onWatch={() => setTab("watch")}
             />
+            <ChangesCard meta={meta} rows={rows} onSelect={setSelected}
+              watchEntries={watch.data?.entries ?? []} />
             <MoversTop3 meta={meta} rows={rows} live={live} onSelect={setSelected} onAll={goMovers} />
             <RsTop3 meta={meta} rows={rows} onSelect={setSelected} onSector={applySector} onAll={goMovers} />
             <SectorHeatmap meta={meta} onSector={applySector} />
@@ -1610,7 +1516,7 @@ export function App() {
                   </div>
                 ))}
               </dl>
-              <button type="button" className="preset mt-3" onClick={() => openPreset({ ...DEFAULT_FILTER, patternOnly: true })}>
+              <button type="button" className="preset mt-3" onClick={() => applyShortcut("patternActive")}>
                 只看形態候選／突破（{stats.patternActive}）
               </button>
             </section>
@@ -1642,16 +1548,16 @@ export function App() {
 
             </div>
 
-            <HoldersDistributionCard institutional={meta?.institutional} />
+            <HoldersDistributionCard institutional={meta?.institutional} iPool={iPool} />
             <section id="data-status" className="flex scroll-mt-24 flex-wrap items-center gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-white px-4 py-3" aria-label="數據功能狀態與來源">
               <h2 className="text-[17px] font-extrabold">數據功能狀態與來源</h2>
               <span className="text-[12.5px] tabular-nums text-[var(--dim)]">邊啲開咗、邊啲停咗 · {meta?.asOf} 篩選快照 · {meta?.universeDetail.unionCount} 檔 · 非投資建議</span>
-              <CapabilityBadges meta={meta} live={live} volatility={volatility} />
+              <CapabilityBadges meta={meta} live={live} volatility={volatility} iPool={iPool} />
               <InfoButton title="數據功能狀態與來源說明">
                 <p>掃描日期 {meta?.asOf}；成分快照：{meta?.constituents.source}（{meta?.constituents.snapshotDate}，非 point-in-time 歷史成分）。篩選池為標普500（503）∪ 納指100（101）∪ 道指30（30）去重合併 {meta?.universeDetail.unionCount} 檔，成分可重疊（標普∩納指 {meta?.universeDetail.overlap["SPX&NDX"]} 檔、道指全數同時屬標普）；相對標普新增 {meta?.universeDetail.newVsSpx.length} 檔（{meta?.universeDetail.newVsSpx.join("、")}）。</p>
                 <p>{meta?.universeDetail.rsMethodologyNote}</p>
                 <p>EPS 為 SEC EDGAR GAAP 攤薄 EPS（單季披露值，不推導 Q4）；S 有三種模式（50 日收市新高代理、形態樞紐、確認突破 5 日內），詳情逐項列明。</p>
-                <p>N：近 30 日 8-K 申報（{meta?.catalystProxyCount} 檔）只作已核實申報事件證據，非催化證明，N 仍待補；I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）：I v1（i.public_13f_broadening.v1）結果就係正式 I，2026Q2→Q3 ledger 通過 {meta?.institutional.iShadow.pass}／未通過 {meta?.institutional.iShadow.fail}／未知 {meta?.institutional.iShadow.unknown}（OKE、XOM artifact，VYLR 無對照；現池 91／422／5，ANT／MDLN 亦未知），未知永不迫做 pass/fail。個股詳情逐檔顯示、篩選工具可用「I 機構支持」條件篩；完整通過要七項全 pass，本次快照 M 全池未通過，所以仍然 0 檔。機構持股已轉 Python 全市場計算（7,355,995 行、25,630 CUSIP、comparable panel 8,794），唔再由 UI 逐檔觸發；Yahoo 只作 scheduler-only fallback／描述。個股詳情另有 SEC EDGAR 基本面（收入／利潤率／ROE／FCF／流動比率等，逐檔懶載入、快取 7 日（跟申報／報告節奏））同 Form 4 內部人交易代理（已標明代理、非機構持倉，唔計入 I）。</p>
+                <p>N：近 30 日 8-K 申報（{meta?.catalystProxyCount} 檔）只作已核實申報事件證據，非催化證明，N 仍待補；I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）：I v1（i.public_13f_broadening.v1）結果就係正式 I，2026Q2→Q3 ledger 通過 {meta?.institutional.iShadow.pass}／未通過 {meta?.institutional.iShadow.fail}／未知 {meta?.institutional.iShadow.unknown}（OKE、XOM artifact，VYLR 無對照；現池 {iPool.pass}／{iPool.fail}／{iPool.unknown}，ANT／MDLN 亦未知），未知永不迫做 pass/fail。個股詳情逐檔顯示、篩選工具可用「I 機構支持」條件篩；完整通過要七項全 pass，本次快照 M 全池未通過，所以仍然 0 檔。機構持股已轉 Python 全市場計算（7,355,995 行、25,630 CUSIP、comparable panel 8,794），唔再由 UI 逐檔觸發；Yahoo 只作 scheduler-only fallback／描述。個股詳情另有 SEC EDGAR 基本面（收入／利潤率／ROE／FCF／流動比率等，逐檔懶載入、快取 7 日（跟申報／報告節奏））同 Form 4 內部人交易代理（已標明代理、非機構持倉，唔計入 I）。</p>
                 <p>Finviz 連結僅供外部比對，本頁不抓取 Finviz 數據，比對結果由你人手標記並存伺服器。CNN Fear &amp; Greed 為預設主讀數（讀數日期見情緒卡，掃描 asOf {meta?.asOf}）；自計 Derived（Replica）只作 fallback／對照，維持快照日期。</p>
                 <p>篩選快照 asOf {meta?.asOf}，刷新更新情緒、指數與異動升幅／跌幅／成交量榜（Yahoo 即時全市場）：撳頂部刷新掣手動更新，唔會自動刷新，刷新結果存伺服器、重載保留；其他異動類別、RS、行業維持快照。形態（VCP／杯柄、蠟燭、圖表）參數未經回測驗證，候選非買入建議；內容不構成投資建議。</p>
               </InfoButton>
@@ -1766,8 +1672,8 @@ export function App() {
             </div>
 
             {filterOpen && (
-              <div className="fixed inset-0 z-40" role="dialog" aria-label="篩選條件">
-                <div className="absolute inset-0 bg-black/35" onClick={() => setFilterOpen(false)} />
+              <Modal label="篩選條件" onClose={() => setFilterOpen(false)}
+                className="fixed inset-0 z-40">
                 <div className="absolute inset-x-0 bottom-0 mx-auto max-h-[88dvh] max-w-3xl overflow-y-auto overscroll-contain rounded-t-3xl bg-[var(--bg)] px-4 pb-safe pt-3 shadow-2xl">
                   <div className="sticky top-0 z-10 -mx-4 flex items-center justify-between gap-2 bg-[var(--bg)] px-4 pb-2">
                     <h2 className="text-[16px] font-extrabold">
@@ -1792,7 +1698,7 @@ export function App() {
                   />
                   <div className="h-4" />
                 </div>
-              </div>
+              </Modal>
             )}
 
             <section className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 rounded-[var(--radius)] border border-[var(--border)] bg-white px-3.5 py-2.5" aria-label="結果排序與匯出">
@@ -1848,7 +1754,7 @@ export function App() {
                 <p className="font-bold">沒有符合目前條件的股票</p>
                 <p className="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-[var(--dim)]">
                   疊加多個預設或條件容易收窄至 0 檔。請移除上方條件 chips，
-                  或撳「篩選」放寬條件。CAN SLIM 完整通過目前 0 檔（七項要全 pass，本次快照 M 全池未通過；I 已 enforced，通過 91 檔可喺篩選工具用「I 機構支持」另行篩選），屬證據狀態，不是程式錯誤。
+                  或撳「篩選」放寬條件。CAN SLIM 完整通過目前 0 檔（七項要全 pass，本次快照 M 全池未通過；I 已 enforced，通過 {iPool.pass} 檔可喺篩選工具用「I 機構支持」另行篩選），屬證據狀態，不是程式錯誤。
                 </p>
               </div>
             ) : (
@@ -1911,7 +1817,18 @@ export function App() {
             </div>
             {watch.isPending ? (
               <p className="py-10 text-center text-[var(--dim)]">載入觀察名單中…</p>
-            ) : watchStocks.length === 0 ? (
+            ) : watch.isError ? (
+              <div role="alert" className="rounded-[var(--radius)] border border-[var(--border)] bg-white p-6 text-center">
+                <p className="font-bold text-[var(--red)]">觀察名單載入失敗</p>
+                <p className="mt-2 text-sm text-[var(--dim)]">
+                  唔代表名單係空——已儲存嘅收藏未必消失，只係今次讀唔到。
+                </p>
+                <button type="button" onClick={() => watch.refetch()}
+                  className="mt-3 min-h-10 rounded-full bg-[var(--accent)] px-4 font-bold text-white">
+                  重新載入觀察名單
+                </button>
+              </div>
+            ) : watchStocks.length === 0 && watchMissing.length === 0 ? (
               <div className="rounded-[var(--radius)] border border-[var(--border)] bg-white p-6 text-center">
                 <p className="font-bold">觀察名單是空的</p>
                 <p className="mt-2 text-sm text-[var(--dim)]">
@@ -1919,9 +1836,40 @@ export function App() {
                 </p>
               </div>
             ) : (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                {watchStocks.map(card)}
-              </div>
+              <>
+                <div className="rounded-[var(--radius)] border border-[var(--border)] bg-white p-3.5 text-[12.5px] leading-relaxed text-[var(--dim)]"
+                  aria-label="觀察名單變化">
+                  <b className="text-[var(--text)]">名單變化（加入記錄）</b>
+                  {(() => {
+                    const entries = watch.data?.entries ?? [];
+                    const prevAsOf = meta?.changes.prevAsOf ?? "";
+                    const added = entries.filter(
+                      (e) => e.addedAt.slice(0, 10) > prevAsOf);
+                    return (
+                      <>
+                        <span>
+                          {" "}自上次掃描（{prevAsOf}）後加入 {added.length} 檔
+                          {added.length > 0 &&
+                            `：${added.map((e) => `${e.symbol}（${e.addedAt.slice(0, 10)}）`).join("、")}`}
+                          。
+                        </span>
+                        <span>
+                          移除未有事件記錄（需要 builder migration 加事件表先做到），
+                          所以呢度唔會顯示移除，亦唔會估算。
+                        </span>
+                      </>
+                    );
+                  })()}
+                </div>
+                {watchMissing.length > 0 && (
+                  <p role="alert" className="rounded-xl bg-[var(--accent-soft)] px-3 py-2 text-[13px] font-semibold text-[var(--accent)]">
+                    另有 {watchMissing.length} 檔已收藏但不在目前掃描池，未能顯示：{watchMissing.join("、")}（仍保留喺名單，匯出清單照包）。
+                  </p>
+                )}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  {watchStocks.map(card)}
+                </div>
+              </>
             )}
           </section>
         )}
@@ -1964,6 +1912,8 @@ export function App() {
       {selected && (
         <Detail
           stock={selected}
+          iLedger={meta?.institutional.iShadow}
+          iPool={iPool}
           compareStatus={compareStatuses[selected.symbol] ?? "unchecked"}
           onSetCompare={(status) =>
             setCompare.mutate({ symbol: selected.symbol, status })
@@ -1987,6 +1937,8 @@ type CompareStatus = "unchecked" | "match" | "mismatch";
 
 function Detail({
   stock: s,
+  iLedger,
+  iPool,
   compareStatus,
   onSetCompare,
   comparePending,
@@ -1995,6 +1947,8 @@ function Detail({
   onClose,
 }: {
   stock: Stock;
+  iLedger?: ICounts;
+  iPool: ICounts;
   compareStatus: CompareStatus;
   onSetCompare: (status: CompareStatus) => void;
   comparePending: boolean;
@@ -2008,8 +1962,8 @@ function Detail({
   const cGrowth =
     ev.C && ev.C.prior.val > 0 ? ev.C.current.val / ev.C.prior.val - 1 : null;
   return (
-    <div className="fixed inset-0 z-40" role="dialog" aria-label={`${s.symbol} 詳情`}>
-      <div className="absolute inset-0 bg-black/35" onClick={onClose} />
+    <Modal label={`${s.symbol} 詳情`} onClose={onClose}
+      className="fixed inset-0 z-40">
       <aside className="absolute inset-0 overflow-y-auto bg-[var(--bg)] p-4 pb-safe sm:inset-x-auto sm:right-0 sm:w-[480px] sm:shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -2163,12 +2117,12 @@ function Detail({
 
         <section className="mt-4 rounded-[var(--radius)] border border-[var(--border)] bg-white p-4" aria-label="CAN SLIM 七項">
 <h3 className="flex flex-wrap items-center gap-2 font-extrabold">
-            CAN SLIM 風格 <span className="text-sm font-semibold text-[var(--dim)]">{s.canSlim.group}</span>
+            CAN SLIM 風格 <span className="text-sm font-semibold text-[var(--dim)]">{s.canSlim.label}</span>
             <span className="rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">待補 ≠ 不符合</span>
             <InfoButton title="CAN SLIM 說明">
               <p>「待補」代表缺資料或來源未驗證，不等於不符合。</p>
               <p>N：創 252 日新高可判通過；近 30 日 8-K 只係已核實申報事件，非催化證明，未創高者 N 待補催化證據。</p>
-              <p>I：I v1（i.public_13f_broadening.v1）已 enforced，結果就係正式 I——comparable cohort 入面 H1≥20 且增減≥max(5, ceil(5% H0))、cohort 解析≥95% 先算通過（2026Q2→Q3 解析 98.13%，ledger 通過 92／未通過 423／未知 3；現池 91／422／5）。呢個係公開 13F 贊助廣度，唔係 IBD 機構質素判定；ownership%／top-1 只係 nullable diagnostics，永不做 gate。Form 4 只係內部人活動參考，唔計入 I。</p>
+              <p>I：I v1（i.public_13f_broadening.v1）已 enforced，結果就係正式 I——comparable cohort 入面 H1≥20 且增減≥max(5, ceil(5% H0))、cohort 解析≥95% 先算通過（2026Q2→Q3 解析 98.13%，ledger 通過 {iLedger?.pass}／未通過 {iLedger?.fail}／未知 {iLedger?.unknown}；現池 {iPool.pass}／{iPool.fail}／{iPool.unknown}）。呢個係公開 13F 贊助廣度，唔係 IBD 機構質素判定；ownership%／top-1 只係 nullable diagnostics，永不做 gate。Form 4 只係內部人活動參考，唔計入 I。</p>
               <p>I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）。「完整通過」要七項全 pass；未知（artifact／無對照）永不迫做 pass/fail。EPS 為 GAAP 攤薄 EPS、單季披露值。</p>
             </InfoButton>
           </h3>
@@ -2282,7 +2236,7 @@ function Detail({
         <HoldersSection symbol={s.symbol} sec13f={s.sec13f} pinned={s.pinned} securityId={s.securityId} />
         <OwnershipSection symbol={s.symbol} />
       </aside>
-    </div>
+    </Modal>
   );
 }
 
@@ -2810,7 +2764,8 @@ function fmtSignedShares(v: number): string {
 // expandable 13F detail only. Candidate verdicts are shadow/audit
 // only — no screener row badge, preset condition, CSV/export field
 // or live CAN SLIM count effect. Official I remains the enforced
-// I v1 outcome (ledger 92/423/3), unchanged by this block.
+// I v1 outcome (ledger counts from meta.institutional.iShadow),
+// unchanged by this block.
 type Challenger = Ownership["challenger"];
 const CHALLENGER_OUTCOME_ZH: Record<string, string> = {
   pass: "通過 pass",
@@ -3374,7 +3329,7 @@ function OwnershipSection({ symbol }: { symbol: string }) {
 type HoldersDistribution = ApiResponse<typeof api, "getHoldersDistribution">;
 type InstitutionalMeta = ApiResponse<typeof api, "getScan">["meta"]["institutional"];
 
-function HoldersDistributionCard({ institutional }: { institutional?: InstitutionalMeta }) {
+function HoldersDistributionCard({ institutional, iPool }: { institutional?: InstitutionalMeta; iPool: ICounts }) {
   const query = useQuery({
     queryKey: ["holders-distribution"],
     queryFn: () => api.getHoldersDistribution({}),
@@ -3435,8 +3390,8 @@ function HoldersDistributionCard({ institutional }: { institutional?: Institutio
         </span>
         <InfoButton title="全市場機構持股報告說明">
           <p>機構持股已由 Python engine 覆蓋全市場：SEC 官方 13F bulk（2026Q2→Q3）全部 CUSIP 入庫，唔再由 UI 逐檔觸發。個股詳情顯示 518 池入面嗰檔嘅 comparable-panel manager count 同正式 I（I v1 enforced）結果；呢張卡顯示全市場 aggregate、四個分母、I ledger，同 pinned ownership run（own-12393db3d59fd599，報告期 2026-09-30、cutoff 2026-11-30）嘅分佈：known 514/518，ANT／MDLN／SYY／VYLR 無 CUSIP 對照，標 unknown，永不當 0。機構持股 strict 用 7 日內 XBRL 分母（n=246），approx 用 8–30 日分母（n=16）分開標示、唔合併；其餘 252 檔分母 unknown，唔估算。&gt;100%（strict 20 檔、approx 2 檔）係分母／申報不一致，flagged 並剔出中位／四分位／範圍／正常分桶，永不 clamp 做 100%，只喺獨立 flagged bucket 計數。</p>
-          <p>I v1（i.public_13f_broadening.v1）enforced 規則：H1≥20 且增減≥max(5, ceil(5% H0))，cohort 解析≥95%（今季 8,794/8,962 = 98.13%）。Ledger 通過 92／未通過 423／未知 3（OKE、XOM artifact，VYLR 無對照）／不適用 0 = 518。未知永不迫做 pass/fail；ownership%／top-1 只係 diagnostics，永不做 gate。</p>
-          <p>I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）。Ledger 係 518 檔機構 universe；現掃描池因 ANT／MDLN 加入係通過 91／未通過 422／未知 5。完整通過要七項全 pass，本次快照 M 全池未通過，所以仍然 0 檔。持有人係季度報告、滯後約 45 日，唔係即時；下方 ownership 分佈只係 diagnostics，唔做 I gate，亦唔合成評分。</p>
+          <p>I v1（i.public_13f_broadening.v1）enforced 規則：H1≥20 且增減≥max(5, ceil(5% H0))，cohort 解析≥95%（今季 8,794/8,962 = 98.13%）。Ledger 通過 {institutional?.iShadow.pass}／未通過 {institutional?.iShadow.fail}／未知 {institutional?.iShadow.unknown}（OKE、XOM artifact，VYLR 無對照）／不適用 {institutional?.iShadow.not_applicable} = {institutional?.iShadow.total}。未知永不迫做 pass/fail；ownership%／top-1 只係 diagnostics，永不做 gate。</p>
+          <p>I 已 enforced（2026-12-22 operator 決定；promotion gate 未過：quarter pairs 1/2、scheduled candidates 0/2，非 gate pass）。Ledger 係 518 檔機構 universe；現掃描池因 ANT／MDLN 加入係通過 {iPool.pass}／未通過 {iPool.fail}／未知 {iPool.unknown}。完整通過要七項全 pass，本次快照 M 全池未通過，所以仍然 0 檔。持有人係季度報告、滯後約 45 日，唔係即時；下方 ownership 分佈只係 diagnostics，唔做 I gate，亦唔合成評分。</p>
         </InfoButton>
         <span className="ml-auto rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">UI 唔觸發 fetch</span>
       </h2>
@@ -3482,7 +3437,7 @@ function HoldersDistributionCard({ institutional }: { institutional?: Institutio
               ))}
             </div>
             <p className="mt-2 text-[12.5px] leading-relaxed tabular-nums text-[var(--dim)]">
-              規則：H1≥{institutional.iShadow.minManagers} 且增減≥max(5, ceil(5% H0))；cohort 解析 {fmt(institutional.iShadow.cohortResolved, 0)}/{fmt(institutional.iShadow.cohortReference, 0)} = {institutional.iShadow.cohortResolutionPct}%（門檻 95%）。未知 3 檔：OKE、XOM artifact，VYLR 無對照，永不迫做 pass/fail。Ledger 對賬 {institutional.iShadow.total}/{institutional.iShadow.expected} {institutional.iShadow.reconciles ? "✓" : "✗"}。Promotion gate：{institutional.iShadow.promotionGate}。可喺篩選工具用「I 機構支持」條件篩選（另有「I v1（13F 廣度）」條件保留 provenance，結果相同）。
+              規則：H1≥{institutional.iShadow.minManagers} 且增減≥max(5, ceil(5% H0))；cohort 解析 {fmt(institutional.iShadow.cohortResolved, 0)}/{fmt(institutional.iShadow.cohortReference, 0)} = {institutional.iShadow.cohortResolutionPct}%（門檻 95%）。未知 {institutional.iShadow.unknown} 檔：OKE、XOM artifact，VYLR 無對照，永不迫做 pass/fail。Ledger 對賬 {institutional.iShadow.total}/{institutional.iShadow.expected} {institutional.iShadow.reconciles ? "✓" : "✗"}。Promotion gate：{institutional.iShadow.promotionGate}。可喺篩選工具用「I 機構支持」條件篩選（另有「I v1（13F 廣度）」條件保留 provenance，結果相同）。
             </p>
           </div>
         </div>
@@ -3644,7 +3599,7 @@ function HoldersDistributionCard({ institutional }: { institutional?: Institutio
                 </div>
               </div>
               <p className="mt-2 text-[11.5px] leading-relaxed text-[var(--dim)]">
-                三項都係 shadow/diagnostic only：唔改正式 I v1（enforced，ledger 92／423／3）、
+                三項都係 shadow/diagnostic only：唔改正式 I v1（enforced，ledger {institutional ? `${institutional.iShadow.pass}／${institutional.iShadow.fail}／${institutional.iShadow.unknown}` : "見上方"}）、
                 唔入 screener row badge、preset、CSV/export，亦唔改 live CAN SLIM count。
               </p>
             </details>
@@ -4164,18 +4119,26 @@ function SentimentCard({ meta, live }: { meta: Meta; live: Live }) {
                 ["一週前", cnn.previous1Week],
                 ["一月前", cnn.previous1Month],
                 ["一年前", cnn.previous1Year],
-              ] as [string, number][]
+              ] as [string, number | null][]
             ).map(([label, v]) => {
-              const delta = cnn.score - v;
+              // Unknown stays unknown: CNN payload missing the field
+              // renders 未知, never the current score as a flat delta.
+              const delta = v === null ? null : cnn.score - v;
               return (
                 <div key={label} className="rounded-lg bg-[var(--bg)] px-2 py-1.5">
                   <dt className="text-[11px] text-[var(--faint)]">{label}</dt>
                   <dd className="flex flex-wrap items-baseline gap-x-1.5">
-                    <span className="font-extrabold">{v.toFixed(2)}</span>
-                    <span className={`text-[11px] font-bold ${delta >= 0 ? "text-[var(--green)]" : "text-[var(--red)]"}`}>
-                      {delta >= 0 ? "+" : ""}
-                      {delta.toFixed(2)}
-                    </span>
+                    {v === null || delta === null ? (
+                      <span className="font-extrabold text-[var(--faint)]">未知</span>
+                    ) : (
+                      <>
+                        <span className="font-extrabold">{v.toFixed(2)}</span>
+                        <span className={`text-[11px] font-bold ${delta >= 0 ? "text-[var(--green)]" : "text-[var(--red)]"}`}>
+                          {delta >= 0 ? "+" : ""}
+                          {delta.toFixed(2)}
+                        </span>
+                      </>
+                    )}
                   </dd>
                 </div>
               );
@@ -4329,9 +4292,7 @@ function MoversTab({
     if (s === "pool" && category === "volume") onCategoryChange("volumeSurge");
     if (s === "market" && category === "volumeSurge") onCategoryChange("volume");
   };
-  const liveNote = liveMovers
-    ? `即時全市場 Yahoo · 刷新 ${fmtRefreshedAt(liveMovers.fetchedAt)}`
-    : null;
+  const liveNoteFor = (key: MoverListKey) => moverListNote(liveMovers, key);
   const liveRow = (
     r: NonNullable<LiveMovers>["gainers"][number],
     primary: string,
@@ -4359,7 +4320,7 @@ function MoversTab({
       label: "升幅",
       note:
         scope === "market"
-          ? (liveNote ?? "全市場榜尚未刷新：撳頂部刷新掣抓 Yahoo 即時榜")
+          ? (liveNoteFor("gainers") ?? "全市場升幅榜尚未刷新：撳頂部刷新掣抓 Yahoo 即時榜")
           : `指數成份股按日漲跌幅排序（升幅最大）· ${meta.asOf} 快照`,
       rows:
         scope === "market"
@@ -4375,7 +4336,7 @@ function MoversTab({
       label: "跌幅",
       note:
         scope === "market"
-          ? (liveNote ?? "全市場榜尚未刷新：撳頂部刷新掣抓 Yahoo 即時榜")
+          ? (liveNoteFor("losers") ?? "全市場跌幅榜尚未刷新：撳頂部刷新掣抓 Yahoo 即時榜")
           : `指數成份股按日漲跌幅排序（跌幅最大）· ${meta.asOf} 快照`,
       rows:
         scope === "market"
@@ -4389,8 +4350,8 @@ function MoversTab({
     {
       key: "volume",
       label: "成交量",
-      note: liveNote
-        ? `成交量最高（絕對股數）· ${liveNote}`
+      note: liveNoteFor("volume")
+        ? `成交量最高（絕對股數）· ${liveNoteFor("volume")}`
         : "成交量榜為 Yahoo 全市場即時榜，尚未刷新：撳頂部刷新掣抓取",
       rows: (liveMovers?.volume ?? []).map((r) =>
         liveRow(r, fmtVolume(r.volume), "text-[var(--accent)]"),
@@ -4504,7 +4465,7 @@ function MoversTab({
         </h2>
         <span className="rounded-full bg-white px-2.5 py-1 text-[12px] text-[var(--dim)] ring-1 ring-[var(--border)]">
           {liveMovers
-            ? `全市場榜已刷新 · ${fmtRefreshedAt(liveMovers.fetchedAt)}`
+            ? `全市場榜刷新 · ${moverTimesSummary(liveMovers)}`
             : `${meta.asOf} 快照 · 非即時`}
         </span>
       </div>
@@ -4577,7 +4538,7 @@ function MoversTab({
         >
           {active.rows.length === 0 && (
             <p className="py-6 text-center text-[13.5px] font-semibold text-[var(--dim)]">
-              全市場榜尚未刷新，撳頂部刷新掣抓 Yahoo 即時榜，或切換「指數成份股」睇快照排行。
+              呢個榜目前無數據（全市場榜可能尚未成功刷新），撳頂部刷新掣抓 Yahoo 即時榜，或切換「指數成份股」睇快照排行。
             </p>
           )}
           <ol className="divide-y divide-[var(--border)]">
@@ -4668,6 +4629,14 @@ function HeaderSelector({
   options: { label: string; current?: boolean; disabledNote?: string }[];
 }) {
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [open]);
   return (
     <div className="relative">
       <button
@@ -5061,8 +5030,8 @@ function VolatilityCard({ volatility }: { volatility: Volatility | null }) {
 // (snapshot / refreshed / disabled) and provenance time separately, so
 // one source failing never masquerades as another being fresh.
 function CapabilityBadges({
-  meta, live, volatility,
-}: { meta: Meta; live: Live; volatility: Volatility | null }) {
+  meta, live, volatility, iPool,
+}: { meta: Meta; live: Live; volatility: Volatility | null; iPool: ICounts }) {
   const caps: { name: string; mode: string; detail: string; tone: string }[] = [
     {
       name: "個股篩選", mode: "快照",
@@ -5088,7 +5057,7 @@ function CapabilityBadges({
     {
       name: "異動榜", mode: live?.movers ? "已刷新" : "快照",
       detail: live?.movers
-        ? `Yahoo 全市場 · 取得 ${fmtRefreshedAt(live.movers.fetchedAt)}`
+        ? `Yahoo 全市場 · ${moverTimesSummary(live.movers)}`
         : "指數成份股快照",
       tone: live?.movers
         ? "bg-[var(--green-bg)] text-[var(--green)]"
@@ -5106,7 +5075,7 @@ function CapabilityBadges({
     },
     {
       name: "基本面／Form 4／機構持股", mode: "已啟用",
-      detail: `SEC EDGAR 基本面逐檔懶載入（快取 7 日）· Form 4 內部人代理（非機構持倉）· 機構持股 Python 全市場 13F primary（${fmt(meta.institutional.aggregateCusips, 0)} CUSIP、panel ${fmt(meta.institutional.comparablePanelManagers, 0)}、2026Q2→Q3）· 正式 I（I v1 enforced）ledger ${meta.institutional.iShadow.pass}/${meta.institutional.iShadow.fail}/${meta.institutional.iShadow.unknown}（通過／未通過／未知；現池 91/422/5）· Yahoo scheduler-only fallback，UI 唔觸發 fetch · operator 決定 enforced，promotion gate 未過（1/2、0/2）`,
+      detail: `SEC EDGAR 基本面逐檔懶載入（快取 7 日）· Form 4 內部人代理（非機構持倉）· 機構持股 Python 全市場 13F primary（${fmt(meta.institutional.aggregateCusips, 0)} CUSIP、panel ${fmt(meta.institutional.comparablePanelManagers, 0)}、2026Q2→Q3）· 正式 I（I v1 enforced）ledger ${meta.institutional.iShadow.pass}/${meta.institutional.iShadow.fail}/${meta.institutional.iShadow.unknown}（通過／未通過／未知；現池 ${iPool.pass}/${iPool.fail}/${iPool.unknown}）· Yahoo scheduler-only fallback，UI 唔觸發 fetch · operator 決定 enforced，promotion gate 未過（1/2、0/2）`,
       tone: "bg-[var(--green-bg)] text-[var(--green)]",
     },
     {
@@ -5145,8 +5114,7 @@ function WhyMatchedDrawer({
 }: { stock: Stock; conds: CondState; asOf: string; onClose: () => void }) {
   const rows = whyMatched(s, conds);
   return (
-    <div className="fixed inset-0 z-50" role="dialog" aria-label={`${s.symbol} 為何命中`}>
-      <div className="absolute inset-0 bg-black/35" onClick={onClose} />
+    <Modal label={`${s.symbol} 為何命中`} onClose={onClose}>
       <div className="absolute inset-x-0 bottom-0 mx-auto max-h-[82dvh] max-w-lg overflow-y-auto rounded-t-2xl bg-white p-4 pb-safe shadow-2xl sm:inset-x-4 sm:bottom-6 sm:rounded-2xl">
         <div className="flex items-start justify-between gap-3">
           <h3 className="font-extrabold">
@@ -5188,7 +5156,128 @@ function WhyMatchedDrawer({
           待補＝缺數據、不適用＝無此結構，兩者都唔當通過。觀察值來自篩選快照（asOf {asOf}），非即時報價；條件命中只係結構篩選，唔係買入建議。
         </p>
       </div>
-    </div>
+    </Modal>
+  );
+}
+
+
+// Phase 5: what changed since the previous scan (embedded
+// changes-data.json via meta.changes) + watchlist added-since.
+// Descriptive transitions only; CAN SLIM letters are scan-time
+// embedded values (I unknown in both scans, enforced I not diffed).
+function ChangesCard({
+  meta, watchEntries, onSelect, rows,
+}: {
+  meta: Meta;
+  watchEntries: { symbol: string; addedAt: string }[];
+  rows: Stock[];
+  onSelect: (s: Stock) => void;
+}) {
+  const c = meta.changes;
+  const [open, setOpen] = useState(false);
+  const bySymbol = useMemo(
+    () => new Map(rows.map((r) => [r.symbol, r])), [rows]);
+  const addedSincePrev = watchEntries.filter(
+    (e) => e.addedAt.slice(0, 10) > c.prevAsOf);
+  const symBtn = (sym: string) => {
+    const s = bySymbol.get(sym);
+    return s ? (
+      <button key={sym} type="button" aria-label={`查看 ${sym} 詳情`}
+        onClick={() => onSelect(s)}
+        className="rounded-full bg-[var(--surface-low)] px-2 py-0.5 font-mono text-[11.5px] font-bold text-[var(--accent)]">
+        {sym}
+      </button>
+    ) : (
+      <span key={sym} className="rounded-full bg-[var(--surface-low)] px-2 py-0.5 font-mono text-[11.5px] font-bold text-[var(--dim)]">
+        {sym}
+      </span>
+    );
+  };
+  const row = (label: string, syms: string[]) =>
+    syms.length > 0 ? (
+      <p className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
+        <span className="font-bold">{label}（{syms.length}）</span>
+        {syms.map(symBtn)}
+      </p>
+    ) : null;
+  const canTotal = Object.values(c.canSlimTransitions)
+    .reduce((a, v) => a + v.length, 0);
+  return (
+    <section className="rounded-[var(--radius)] border border-[var(--border)] bg-white p-4"
+      aria-label="自上次掃描變化">
+      <h2 className="flex flex-wrap items-center gap-2 font-bold">
+        自上次掃描變化
+        <span className="rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
+          {c.prevAsOf} → {c.currAsOf} · 描述性
+        </span>
+        <InfoButton title="自上次掃描變化說明">
+          <p>比較今次掃描（{c.currAsOf}）同上次掃描（{c.prevAsOf}）嘅嵌入快照：成分出入、Minervini 8/8 出入、VCP／杯柄活躍出入、圖表主形態轉換、CAN SLIM 字母轉換同 RS 大幅移動。只係狀態轉換記錄，唔係訊號或建議。</p>
+          <p>CAN SLIM 字母係掃描時嵌入值（兩次 I 都係 unknown；enforced I 係面板覆寫，唔喺度 diff）。成分出入係指數成分變動，唔係形態訊號。</p>
+          <p>觀察名單只記錄加入時間（addedAt）；移除未有事件記錄（需要 builder migration 先加到事件表），所以呢度只顯示「自上次掃描後加入」，唔會顯示移除。</p>
+        </InfoButton>
+      </h2>
+      <dl className="mt-3 grid grid-cols-2 gap-2 text-center tabular-nums sm:grid-cols-4">
+        {([
+          [`${c.summary.minervini8Prev} → ${c.summary.minervini8Curr}`, "Minervini 8/8"],
+          [`${c.summary.patActivePrev} → ${c.summary.patActiveCurr}`, "VCP／杯柄活躍"],
+          [`${c.summary.chartPrimaryCandidatePrev} → ${c.summary.chartPrimaryCandidateCurr}`, "圖表主形態候選"],
+          [`${c.summary.chartPrimaryConfirmedPrev} → ${c.summary.chartPrimaryConfirmedCurr}`, "圖表主形態確認"],
+        ] as [string, string][]).map(([n, label]) => (
+          <div key={label} className="rounded-xl bg-[var(--bg)] px-2 py-2">
+            <dd className="text-[15px] font-extrabold">{n}</dd>
+            <dt className="text-[11px] leading-tight text-[var(--dim)]">{label}</dt>
+          </div>
+        ))}
+      </dl>
+      <div className="mt-3 space-y-1.5">
+        {row("成分新入", c.universeAdded)}
+        {row("成分移出", c.universeRemoved)}
+        {row("新入 Minervini 8/8", c.minervini8Entered)}
+        {row("離開 Minervini 8/8", c.minervini8Left)}
+        {row("新入形態活躍", c.patActiveEntered)}
+        {row("離開形態活躍", c.patActiveLeft)}
+        {row(`自 ${c.prevAsOf} 後加入觀察名單`,
+          addedSincePrev.map((e) => e.symbol))}
+      </div>
+      <button type="button" aria-expanded={open}
+        aria-label={`展開轉換明細：形態 ${c.patTransitions.length}、圖表 ${c.chartTransitions.length}、CAN SLIM ${canTotal}`}
+        onClick={() => setOpen(!open)}
+        className="mt-3 min-h-9 rounded-full border border-[var(--border)] bg-white px-3.5 text-[12.5px] font-bold text-[var(--accent)]">
+        轉換明細（VCP／杯柄 {c.patTransitions.length} · 圖表主形態 {c.chartTransitions.length} · CAN SLIM 字母 {canTotal}）{open ? " ▴" : " ▾"}
+      </button>
+      {open && (
+        <div className="mt-2.5 space-y-2.5 text-[12.5px] leading-relaxed">
+          <p>
+            <b>RS 大幅移動（首 {c.rsMovers.length}）：</b>
+            {c.rsMovers.map((m) =>
+              `${m.symbol} ${m.from}→${m.to}（${m.delta >= 0 ? "+" : ""}${m.delta}）`,
+            ).join("、")}
+          </p>
+          <p>
+            <b>CAN SLIM 字母轉換：</b>
+            {Object.entries(c.canSlimTransitions)
+              .filter(([, v]) => v.length > 0)
+              .map(([k, v]) =>
+                `${k} ${v.length} 檔（${v.map((x) => `${x.symbol} ${x.from}→${x.to}`).join("、")}）`,
+              ).join("；") || "無"}
+          </p>
+          <p>
+            <b>VCP／杯柄狀態轉換（{c.patTransitions.length}）：</b>
+            {c.patTransitions.map((x) =>
+              `${x.symbol} ${x.from[0] ?? "無"}/${x.from[1]}→${x.to[0] ?? "無"}/${x.to[1]}`,
+            ).join("、")}
+          </p>
+          <p>
+            <b>圖表主形態轉換（{c.chartTransitions.length}）：</b>
+            {c.chartTransitions.slice(0, 40).map((x) =>
+              `${x.symbol} ${x.from ? x.from.join("/") : "無"}→${x.to ? x.to.join("/") : "無"}`,
+            ).join("、")}
+            {c.chartTransitions.length > 40 &&
+              ` …（另 ${c.chartTransitions.length - 40} 檔未列）`}
+          </p>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -5196,13 +5285,15 @@ function QuickScreenerCard({
   meta,
   stats,
   watchCount,
-  onPreset,
+  iPoolPass,
+  onShortcut,
   onWatch,
 }: {
   meta: Meta;
   stats: { minervini: number; canSlim: number; vcpCand: number; vcpActive: number; cupCand: number; near: number; cross: number; total: number };
   watchCount: number;
-  onPreset: (f: FilterState) => void;
+  iPoolPass: number;
+  onShortcut: (kind: OverviewShortcut) => void;
   onWatch: () => void;
 }) {
   const q = meta.quickScreener;
@@ -5217,11 +5308,11 @@ function QuickScreenerCard({
           <InfoButton title="快速篩選說明">
             <p>數字為 {meta.asOf} 真掃描計數，點按即套用到篩選工具。</p>
             <p>
-              CAN SLIM 完整通過 {q.canSlimEvaluableCompletePass} 檔：{q.canSlimLabel}；M 市場代理全池未通過，正式 I 未知 {meta.unknownCounts["I"]} 檔、N（{meta.unknownCounts["N"]} 檔）待補證據——待補 ≠ 不符合。I 已 enforced（operator 決定，promotion gate 未過），現池通過 91 檔可喺篩選工具用「I 機構支持」另行篩選。
+              CAN SLIM 完整通過 {q.canSlimEvaluableCompletePass} 檔：{q.canSlimLabel}；M 市場代理全池未通過，正式 I 未知 {meta.unknownCounts["I"]} 檔、N（{meta.unknownCounts["N"]} 檔）待補證據——待補 ≠ 不符合。I 已 enforced（operator 決定，promotion gate 未過），現池通過 {iPoolPass} 檔可喺篩選工具用「I 機構支持」另行篩選。
             </p>
             <p>波動收縮（VCP）／杯柄候選參數未經回測驗證，候選非買入建議。自選篩選為你的觀察名單檔數。</p>
             <p>
-              另有接近樞紐 {stats.near} 檔、Minervini 8/8 ＋ C/A/L 交叉 {stats.cross} 檔，可在篩選工具的預設篩選套用。
+              接近樞紐（距50日樞紐 −3%~0%）{stats.near} 檔、Minervini 8/8 ＋ C/A/L 交叉 {stats.cross} 檔，撳下方磚即注入同一組條件。磚面數字就係注入條件單獨套用嘅結果；若已有其他條件，結果會再收窄（UNION 注入，唔會取代）。
             </p>
           </InfoButton>
         </>
@@ -5232,7 +5323,7 @@ function QuickScreenerCard({
         <button
           type="button"
           aria-label={`趨勢模版，Minervini 八項全通過 ${stats.minervini} 檔，套用篩選`}
-          onClick={() => onPreset({ ...DEFAULT_FILTER, strategies: ["MINERVINI"] })}
+          onClick={() => onShortcut("minervini")}
           className="rounded-xl bg-[var(--accent)] p-3 text-left text-white"
         >
           <span className="flex items-start justify-between">
@@ -5244,7 +5335,7 @@ function QuickScreenerCard({
         <button
           type="button"
           aria-label={`CAN SLIM 完整通過 ${stats.canSlim} 檔，套用篩選`}
-          onClick={() => onPreset({ ...DEFAULT_FILTER, strategies: ["CAN_SLIM"] })}
+          onClick={() => onShortcut("canSlim")}
           className={tile}
         >
           <span className="flex items-start justify-between">
@@ -5259,8 +5350,8 @@ function QuickScreenerCard({
       <div className="mt-2 grid grid-cols-3 gap-2">
         <button
           type="button"
-          aria-label={`波動收縮 VCP 候選／弱量突破 ${stats.vcpActive} 檔，套用篩選`}
-          onClick={() => onPreset({ ...DEFAULT_FILTER, patternKind: "VCP" })}
+          aria-label={`波動收縮 VCP 候選／弱量／確認突破 ${stats.vcpActive} 檔，套用篩選`}
+          onClick={() => onShortcut("vcp")}
           className={tile}
         >
           <span className="flex items-start justify-between">
@@ -5272,7 +5363,7 @@ function QuickScreenerCard({
         <button
           type="button"
           aria-label={`杯柄型態候選 ${stats.cupCand} 檔，套用篩選`}
-          onClick={() => onPreset({ ...DEFAULT_FILTER, patternKind: "CUP" })}
+          onClick={() => onShortcut("cup")}
           className={tile}
         >
           <span className="flex items-start justify-between">
@@ -5292,6 +5383,32 @@ function QuickScreenerCard({
             <span aria-hidden className="text-[12px] text-[var(--accent)]">★</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">自選篩選</span>
+        </button>
+      </div>
+      <div className="mt-2 grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          aria-label={`接近樞紐，距50日樞紐 −3% 至 0% ${stats.near} 檔，套用篩選`}
+          onClick={() => onShortcut("nearPivot")}
+          className={tile}
+        >
+          <span className="flex items-start justify-between">
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.near}</span>
+            <span aria-hidden className="text-[12px] text-[var(--accent)]">◎</span>
+          </span>
+          <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">接近樞紐 −3%~0%</span>
+        </button>
+        <button
+          type="button"
+          aria-label={`Minervini 8/8 加 CAN SLIM C A L 交叉 ${stats.cross} 檔，套用篩選`}
+          onClick={() => onShortcut("cross")}
+          className={tile}
+        >
+          <span className="flex items-start justify-between">
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.cross}</span>
+            <span aria-hidden className="text-[12px] text-[var(--accent)]">✕</span>
+          </span>
+          <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">Minervini＋C/A/L 交叉</span>
         </button>
       </div>
     </DashCard>
@@ -5355,7 +5472,7 @@ function MoversTop3({
           異動股一覽 <span className="text-[12px] font-semibold text-[var(--dim)]">首3位</span>
           <InfoButton title="異動股一覽說明">
             {liveMovers ? (
-              <p>即時全市場 Yahoo（day gainers／losers／most actives，可能有延遲）· 刷新 {fmtRefreshedAt(liveMovers.fetchedAt)}：Gainer／Loser 按日漲跌排序，Volume 按成交量排序，唔限於 518 檔掃描池。</p>
+              <p>即時全市場 Yahoo（day gainers／losers／most actives，可能有延遲）· 各榜刷新時間 {moverTimesSummary(liveMovers)}（部分刷新失敗嘅榜保留舊時間／未刷新標示）：Gainer／Loser 按日漲跌排序，Volume 按成交量排序，唔限於 518 檔掃描池。</p>
             ) : (
               <p>{meta.asOf} 快照（非即時）：Gainer／Loser 按日漲跌排序，Volume 按量比50（對此前 50 日均量）排序。撳頂部刷新掣會改為 Yahoo 即時全市場榜。</p>
             )}
@@ -5376,6 +5493,11 @@ function MoversTop3({
         />
       }
     >
+      {items.length === 0 && (
+        <p className="py-4 text-center text-[13px] font-semibold text-[var(--dim)]">
+          呢個全市場榜尚未成功刷新（無舊值），撳頂部刷新掣再試。
+        </p>
+      )}
       <ol className="divide-y divide-[var(--surface-container)]">
         {items.map((r, i) => {
           const stock = bySymbol.get(r.symbol);

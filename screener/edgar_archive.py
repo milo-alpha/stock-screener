@@ -442,6 +442,16 @@ class EdgarArchive:
         Row-level view for small archives/tests; bulk-scale callers
         use effective_accessions + SQL aggregation instead of
         materialising ~1M rows.
+
+        CANONICAL amendment semantics -- every aggregator over
+        effective accessions (ownership.materialize_ownership,
+        sec13f_bulk._agg_side) must match this exactly: split rows
+        within one accession sum; a later adds_new_holdings
+        accession REPLACES the base row for the same (cusip,
+        put_call, discretion, share_type, title) key, never sums
+        across accessions; a zero-share supplement row therefore
+        removes that holding. Summing across accessions double-
+        counts supplemented positions.
         """
         accessions, quarantined, notices = \
             self.effective_accessions(period, cutoff)

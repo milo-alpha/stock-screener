@@ -5,10 +5,12 @@
 // evaluator/preview parity with deterministic ordering.
 import { describe, expect, test } from "bun:test";
 import {
-COND_BY_ID, PRESETS, applyPreset, evalCondDetail, evalConds, evaluateAnd,
-fourStateCounts, importPlan, injectConds, whyMatched,
+COND_BY_ID, OVERVIEW_SHORTCUTS, PRESETS, applyPreset, evalCondDetail,
+evalConds, evaluateAnd, fourStateCounts, importPlan, injectConds,
+overviewShortcutCount, runtimeAbsentOptions, whyMatched,
 newOperationId, normalizeConds, normalizeValue, presetState,
 previewCount, recordResolved, revokeApplication, sortedCondEntries,
+type OverviewShortcut,
 type CondState, type Stock,
 } from "./screener";
 
@@ -87,7 +89,7 @@ function stock(symbol: string, rsRating: number | null, extra: Partial<Stock> = 
         ownershipPct: null, top1Pct: null, diagnosticsGateI: false,
       },
     },
-    patternScan: { bestActive: null, bestRr: null, unknownReason: "no_active_pattern_with_known_rr" },
+    patternScan: { bestActive: null, bestRr: null, unknownReason: "no_active_pattern_with_known_rr", entries: [] },
     ...extra,
   } as Stock;
 }
@@ -100,7 +102,7 @@ describe("Task1 normalization / availability", () => {
     const { conds, dropped } = normalizeConds({
       nope: 1,
       cup_depth: 20,
-      pat_type: ["CUP"],
+      chart_type: ["HIGH_TIGHT_FLAG"],
       can_I: "pass",
       can_N: "pass",
       rs_rating: 80,
@@ -112,7 +114,7 @@ describe("Task1 normalization / availability", () => {
     const reasons = Object.fromEntries(dropped.map((d) => [d.condId, d.reason]));
     expect(reasons["nope"]).toContain("未知");
     expect(reasons["cup_depth"]).toContain("未匯出");
-    expect(reasons["pat_type"]).toContain("未出現");
+    expect(reasons["chart_type"]).toContain("未出現");
     expect(reasons["can_I"]).toBeUndefined();
     expect(reasons["can_N"]).toBeUndefined();
   });
@@ -375,5 +377,267 @@ describe("structure conditions (S/R, TL, Multiple, Channel)", () => {
     expect(evalCondDetail(chan, "channel_dir", ["down"]).state).toBe("pass");
     expect(evalCondDetail(chan, "channel_dir", ["down"]).observed)
       .toContain("Channel Down");
+  });
+});
+
+describe("overview shortcut tile counts vs injected filters", () => {
+  const pat = (pattern: string | null, state: string) => ({
+    close: 50,
+    pat: { ...rows[0]!.pat, pattern, state },
+  }) as Partial<Stock>;
+  const pool: Stock[] = [
+    // (close 50 vs default pivot 112 keeps non-pivot rows out of nearPivot)
+    stock("MIN", 90, { close: 50,
+      minervini: { status: "pass", passed: 8, rules: {} },
+      canSlim: {
+        ...rows[0]!.canSlim, status: "pass", group: "完整通過",
+        rules: { C: "pass", A: "pass", L: "pass" },
+      },
+    }),
+    // status pass but passed<8 (and vice versa below): tile must follow
+    // the injected min_passed>=8, not the status field.
+    stock("MIN2", 90, { close: 50, minervini: { status: "pass", passed: 7, rules: {} } }),
+    stock("VCPW", 90, pat("VCP", "weak")),
+    stock("VCPC", 90, pat("VCP", "confirmed")),
+    stock("VCPX", 90, pat("VCP", "candidate")),
+    stock("CUPC", 90, pat("CUP_HANDLE", "candidate")),
+    stock("CUPX", 90, pat("CUP_HANDLE", "confirmed_breakout")),
+    // pivot distance exactly 0 and exactly -3%: both inside [-3, 0].
+    stock("PIV0", 90, {
+      close: 112,
+      canSlim: { ...rows[0]!.canSlim, evidence: { ...rows[0]!.canSlim.evidence, S: { pivot: 112, bt: false, bt1: false, volumeRatio: null } } },
+    }),
+    stock("PIV3", 90, {
+      close: 97,
+      canSlim: { ...rows[0]!.canSlim, evidence: { ...rows[0]!.canSlim.evidence, S: { pivot: 100, bt: false, bt1: false, volumeRatio: null } } },
+    }),
+    stock("NONE", 90, { close: 50 }),
+  ];
+  test("every tile count equals its injected-condition result", () => {
+    const kinds = Object.keys(OVERVIEW_SHORTCUTS) as OverviewShortcut[];
+    for (const kind of kinds) {
+      const { conds, dropped } = normalizeConds(
+        OVERVIEW_SHORTCUTS[kind].conds);
+      // No tile condition may be silently dropped at ingestion (the old
+      // CUP absent-option bug returned the whole pool).
+      expect(dropped).toEqual([]);
+      const injected = evalConds(pool, Object.fromEntries(
+        Object.entries(conds).map(([id, value]) => [
+          id, { value, source: "shortcut-overview" }])));
+      expect(overviewShortcutCount(pool, kind)).toBe(injected.length);
+    }
+  });
+  test("latent parity cases resolve to the injected semantics", () => {
+    expect(overviewShortcutCount(pool, "minervini")).toBe(1);
+    expect(overviewShortcutCount(pool, "canSlim")).toBe(1);
+    // weak + confirmed raw states count (pat_state test normalizes them)
+    expect(overviewShortcutCount(pool, "vcp")).toBe(3);
+    // cup tile is candidates only, not every cup pattern
+    expect(overviewShortcutCount(pool, "cup")).toBe(1);
+    expect(overviewShortcutCount(pool, "nearPivot")).toBe(2);
+    expect(overviewShortcutCount(pool, "cross")).toBe(1);
+    expect(overviewShortcutCount(pool, "patternActive")).toBe(5);
+  });
+  test("cup with zero hits is 0, not the whole pool", () => {
+    expect(overviewShortcutCount(rows, "cup")).toBe(0);
+    const { conds } = normalizeConds({ pat_type: ["CUP"] });
+    expect(conds["pat_type"]).toEqual(["CUP"]);
+  });
+});
+
+describe("grouped same-instance pattern/candle matching", () => {
+  const chartPat = (pattern: string, status: string, direction: string) => ({
+    pattern, nameZh: pattern, direction, status, extended: false,
+    statusLabel: status, pivot: null, neckline: null, invalidation: null,
+    distPct: -1, target: null, label: null,
+  }) as NonNullable<Stock["chartPat"]["primary"]>;
+  const cross = stock("CROSS", 90, {
+    chartPat: {
+      status: "candidate",
+      // Bull flag is only a candidate; the confirmed pattern is a
+      // bearish double top. Cross-instance matching would pass
+      // type=BULL_FLAG + status=confirmed + dir=bullish.
+      primary: chartPat("DOUBLE_TOP", "confirmed", "bearish"),
+      secondary: [chartPat("BULL_FLAG", "candidate", "bullish")],
+      version: "v2",
+    },
+    candle: {
+      ...rows[0]!.candle,
+      signals: [
+        { key: "hammer", nameZh: "錘頭", direction: "bullish", bias: "bullish",
+          shortTrend: "up", macroTrend: "up", needsConfirm: false,
+          barsAgo: 2, strength: 1, volumeConfirm: false, nearKeyLevel: false },
+        { key: "doji", nameZh: "十字星", direction: "neutral", bias: "neutral",
+          shortTrend: "down", macroTrend: "down", needsConfirm: true,
+          barsAgo: 0, strength: 3, volumeConfirm: true, nearKeyLevel: true },
+      ],
+    },
+  });
+  const conds = (plain: Record<string, unknown>): CondState =>
+    Object.fromEntries(Object.entries(plain).map(([id, value]) => [
+      id, { value, source: "manual" }])) as CondState;
+
+  test("chart type+status+direction must hold on one instance", () => {
+    expect(evalConds([cross], conds({
+      chart_type: ["BULL_FLAG"], chart_status: ["confirmed"],
+      chart_dir: ["bullish"],
+    }))).toHaveLength(0);
+    expect(evalConds([cross], conds({
+      chart_type: ["BULL_FLAG"], chart_status: ["candidate"],
+      chart_dir: ["bullish"],
+    }))).toHaveLength(1);
+    expect(evalConds([cross], conds({
+      chart_type: ["DOUBLE_TOP"], chart_status: ["confirmed"],
+    }))).toHaveLength(1);
+    // Single conditions keep any-instance semantics.
+    expect(evalConds([cross], conds({ chart_status: ["confirmed"] })))
+      .toHaveLength(1);
+  });
+  test("candle bias+strength+barsAgo must hold on one signal", () => {
+    // Bullish hammer is 1-star 2-days-ago; 3-star today is neutral doji.
+    expect(evalConds([cross], conds({
+      candle_bias: ["bullish"], candle_strength: 3, candle_bars_ago: 0,
+    }))).toHaveLength(0);
+    expect(evalConds([cross], conds({
+      candle_bias: ["bullish"], candle_strength: 1, candle_bars_ago: 2,
+    }))).toHaveLength(1);
+  });
+  test("why-matched names the matched instance; cross-instance fail explains", () => {
+    const ok = whyMatched(cross, conds({
+      chart_type: ["BULL_FLAG"], chart_status: ["candidate"],
+    }));
+    expect(ok.every((d) => d.state === "pass")).toBe(true);
+    expect(ok[0]!.observed).toContain("同一實例：BULL_FLAG");
+    const bad = whyMatched(cross, conds({
+      chart_type: ["BULL_FLAG"], chart_status: ["confirmed"],
+    }));
+    expect(bad.every((d) => d.state === "fail")).toBe(true);
+    expect(bad[0]!.observed).toContain("無同一圖表形態實例同時符合全部條件");
+    const counts = fourStateCounts([cross], conds({
+      chart_type: ["BULL_FLAG"], chart_status: ["confirmed"],
+    }));
+    expect(counts).toMatchObject({ pass: 0, fail: 1, denominator: 1 });
+  });
+  test("trendline categories must hold on one line", () => {
+    const s = stock("TL", 90, {
+      structure: {
+        ...rows[0]!.structure,
+        trendlines: [
+          { kind: "support", direction: "down", slopePctPer20: -2,
+            projected: 100, distPct: -9 },
+          { kind: "resistance", direction: "up", slopePctPer20: 2,
+            projected: 111, distPct: 0.9 },
+        ],
+      },
+    });
+    expect(evalConds([s], conds({
+      trendline: ["tl_support", "tl_up"],
+    }))).toHaveLength(0);
+    expect(evalConds([s], conds({
+      trendline: ["tl_resistance", "tl_up", "tl_near"],
+    }))).toHaveLength(1);
+    expect(evalConds([s], conds({
+      trendline: ["tl_support", "tl_resistance"],
+    }))).toHaveLength(1);
+  });
+});
+
+describe("Phase 6 unified pattern conditions (grouped, four-state)", () => {
+  const entry = (over: Record<string, unknown>) => ({
+    pattern: "DOUBLE_BOTTOM", direction: "bullish", status5: "forming",
+    quality: 80, timeframe: "daily", rr: 1.5, rrReason: null,
+    distPct: -2, ...over,
+  }) as Stock["patternScan"]["entries"][number];
+  const s = stock("PS", 90, {
+    patternScan: {
+      bestActive: null, bestRr: null, unknownReason: null,
+      entries: [
+        entry({}),
+        // High quality/RR but weekly bearish confirmed: must not lend
+        // quality/RR to the daily bullish forming double bottom.
+        entry({ pattern: "DOUBLE_TOP", direction: "bearish",
+          status5: "confirmed", quality: 95, timeframe: "weekly", rr: 3 }),
+        entry({ pattern: "BULL_FLAG", status5: "confirmed",
+          quality: 60, rr: null, rrReason: "missing_target" }),
+      ],
+    },
+  });
+  const conds = (plain: Record<string, unknown>): CondState =>
+    Object.fromEntries(Object.entries(plain).map(([id, value]) => [
+      id, { value, source: "manual" }])) as CondState;
+
+  test("quality/RR/timeframe/status/direction same instance", () => {
+    expect(evalConds([s], conds({
+      ps_type: ["DOUBLE_BOTTOM"], ps_quality: 90,
+    }))).toHaveLength(0);
+    expect(evalConds([s], conds({
+      ps_type: ["DOUBLE_BOTTOM"], ps_status: ["forming"],
+      ps_direction: ["bullish"], ps_timeframe: ["daily"],
+      ps_quality: 70, ps_rr: 1, ps_dist: [-5, 0],
+    }))).toHaveLength(1);
+    expect(evalConds([s], conds({
+      ps_direction: ["bearish"], ps_timeframe: ["daily"],
+    }))).toHaveLength(0);
+  });
+  test("RR unknown is 待補 in why-matched/counts, never pass or fail", () => {
+    const c = conds({ ps_type: ["BULL_FLAG"], ps_rr: 1 });
+    expect(evalConds([s], c)).toHaveLength(0);
+    const w = whyMatched(s, c);
+    expect(w.find((d) => d.id === "ps_rr")?.state).toBe("unknown");
+    expect(w.find((d) => d.id === "ps_type")?.state).toBe("pass");
+    expect(fourStateCounts([s], c))
+      .toMatchObject({ pass: 0, fail: 0, unknown: 1, na: 0 });
+  });
+  test("no entries is na; why-matched names the instance", () => {
+    const empty = rows[0]!;
+    expect(whyMatched(empty, conds({ ps_quality: 70 }))[0]?.state)
+      .toBe("na");
+    const w = whyMatched(s, conds({
+      ps_type: ["DOUBLE_BOTTOM"], ps_quality: 70,
+    }));
+    expect(w[0]!.observed).toContain("同一實例：雙底");
+    expect(w[0]!.observed).toContain("質素80");
+  });
+});
+
+describe("runtime absent options (phantom protection)", () => {
+  test("absent derived from rows overrides static list", () => {
+    const withCup = stock("CUPX", 90, {
+      chartPat: {
+        status: "candidate",
+        primary: {
+          pattern: "CUP_HANDLE_CHART", nameZh: "杯柄（圖表）",
+          direction: "bullish", status: "candidate", extended: false,
+          statusLabel: "候選", pivot: null, neckline: null,
+          invalidation: null, distPct: -1, target: null, label: null,
+        } as NonNullable<Stock["chartPat"]["primary"]>,
+        secondary: [], version: "v2",
+      },
+    });
+    const absent = runtimeAbsentOptions([withCup]);
+    // Cup chart present in rows => selectable at runtime, even though
+    // the static fallback lists it absent.
+    expect(absent["chart_type"]).not.toContain("CUP_HANDLE_CHART");
+    expect(absent["chart_type"]).toContain("BULL_FLAG");
+    expect(normalizeConds(
+      { chart_type: ["CUP_HANDLE_CHART"] }, absent).conds["chart_type"],
+    ).toEqual(["CUP_HANDLE_CHART"]);
+    // Without rows the static fallback still drops it as 未出現.
+    expect(normalizeConds({ chart_type: ["CUP_HANDLE_CHART"] }).conds)
+      .toEqual({});
+    // Candle types absent from rows become 未出現 at runtime.
+    expect(absent["candle_type"]).toContain("evening_star");
+    expect(normalizeConds(
+      { candle_type: ["evening_star"] }, absent).dropped[0]?.reason,
+    ).toContain("未出現");
+  });
+  test("can_I not_applicable is na and never hits notfail", () => {
+    const na = stock("NA", 90, {
+      canSlim: { ...rows[0]!.canSlim, rules: { I: "not_applicable" } },
+    });
+    expect(evalCondDetail(na, "can_I", "pass").state).toBe("na");
+    expect(evalConds([na], {
+      can_I: { value: "notfail", source: "manual" },
+    })).toHaveLength(0);
   });
 });

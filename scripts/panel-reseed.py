@@ -14,6 +14,9 @@ is reproducible from files the engine already wrote:
   ownership-data.json     <- outputs/ownership-profile.json
   pattern-scan-data.json  <- outputs/pattern-scan.json
   i-challenger-data.json  <- outputs/i-challenger-shadow.json
+  changes-data.json       <- newest vs previous phase1_scan_<asOf>.json
+                             (what changed since the previous scan;
+                             descriptive transitions only)
 
 NOT regenerable from files (fail-closed, never fabricated):
   institutional-data.json <- generated read-only from the engine DB
@@ -74,6 +77,7 @@ REQUIRED = [
     "scan-data.json", "charts.json", "weekly-charts.json",
     "release-data.json", "ownership-data.json", "pattern-scan-data.json",
     "i-challenger-data.json", "institutional-data.json",
+    "changes-data.json",
 ]
 
 
@@ -144,12 +148,24 @@ def scan_row(row, chart_symbols):
             block.pop("basis", None)
     # S evidence: pivot_H_t -> pivot, drop H_t bookkeeping duplicates
     s_ev = evidence.get("S")
-    if isinstance(s_ev, dict) and "pivotHt" in s_ev:
-        s_ev["pivot"] = r2(s_ev.pop("pivotHt"))
-        for k in ("bt", "bt1"):
+    if isinstance(s_ev, dict):
+        # Engine pivot_H_t/B_t/B_t_1 camelize to pivotHT/BT/BT1; the
+        # panel schema reads pivot/bt/bt1. Rename explicitly (the old
+        # pivotHt spelling never matched, leaving pivot phantom-null).
+        if "pivotHT" in s_ev:
+            s_ev["pivot"] = r2(s_ev.pop("pivotHT"))
+        if "BT" in s_ev:
+            s_ev["bt"] = s_ev.pop("BT")
+        if "BT1" in s_ev:
+            s_ev["bt1"] = s_ev.pop("BT1")
+        for k in ("pivot", "bt", "bt1", "volumeRatio"):
             s_ev.setdefault(k, None)
+    # Engine-emitted final CAN SLIM: label/iFinal travel with
+    # status/group/rules so the panel renders the engine gate
+    # instead of recomputing its own in TS.
     can_slim = {
         "status": can["status"], "group": can["group"],
+        "label": can.get("label"), "iFinal": bool(can.get("iFinal")),
         "rules": can["rules"], "reasons": can.get("rule_reasons", {}),
         "evidence": round_floats(evidence, 4),
     }
@@ -171,7 +187,10 @@ def scan_row(row, chart_symbols):
         "dollarVolume": round(row["dollarVolume"]) if row.get("dollarVolume") is not None else None,
         "sModes": row.get("sModes"), "catalystProxy": row.get("catalystProxy"),
         "finvizUrl": row.get("finvizUrl"), "close": r2(row.get("close")),
-        "lastBarDate": row.get("lastBarDate"), "rs": rs,
+        "lastBarDate": row.get("lastBarDate"),
+        "dataStatus": row.get("dataStatus", "aligned"),
+        "sessionAlignment": row.get("sessionAlignment"),
+        "rs": rs,
         "rsExclusion": row.get("rs_exclusion"),
         "minervini": {"status": row["minervini"]["status"],
                       "passed": row["minervini"]["passed_count"],
@@ -216,6 +235,18 @@ def sentiment_trim(sent):
 def build_scan(chart_symbols, existing):
     src_path = newest_scan()
     src = load(src_path)
+    # A limited/partial scan must never reseed the panel as the
+    # full universe (same guard as release publish).
+    scope = src.get("scanScope") or {}
+    detail = src.get("universeDetail") or {}
+    declared = scope.get("universeCount") or detail.get("unionCount")
+    scanned = scope.get("scannedCount") or detail.get("scannedCount") \
+        or len(src["results"])
+    if scope.get("isPartial") or detail.get("isPartial") or (
+            declared and scanned < declared):
+        raise Refuse(
+            f"partial scan ({scanned}/{declared} of universe) "
+            "must not reseed the panel; rerun without --limit")
     results = [scan_row(r, chart_symbols) for r in src["results"]]
     rule_versions = dict(src["ruleVersions"])
     if "sentiment" not in rule_versions and src.get("sentiment", {}).get("replica"):
@@ -258,6 +289,9 @@ def build_scan(chart_symbols, existing):
         "indices": round_floats(src["indices"], 2),
         "sectorHeatmap": round_floats(src["sectorHeatmap"], 2),
         "quickScreener": src["quickScreener"],
+        "scanScope": src.get("scanScope"),
+        "sessionAlignment": src.get("sessionAlignment"),
+        "canSlimFinal": bool(src.get("canSlimFinal")),
     }
     return {"meta": meta, "results": results}, src_path.name
 
@@ -682,6 +716,121 @@ def build_i_challenger():
     return {"meta": meta, "rows": rows}, "outputs/i-challenger-shadow.json"
 
 
+# ---------------------------------------------------------------- changes
+def _scan_files():
+    return sorted(OUT.glob("phase1_scan_????-??-??.json"))
+
+
+def build_changes():
+    """What changed since the previous scan (Phase 5).
+
+    Compares the newest engine scan with the previous dated scan on
+    fields both carry with the same semantics (universe, Minervini
+    passed_count, CAN SLIM rule letters as embedded at scan time --
+    I is the scan-time unknown in both, enforced I is a panel-side
+    override and is NOT diffed here -- VCP/cup pat state, chart
+    primary pattern/status, RS rating). Descriptive transitions
+    only; a symbol absent from one scan is universe in/out, never a
+    fabricated transition. Fail-closed when no previous scan exists.
+    """
+    files = _scan_files()
+    if len(files) < 2:
+        raise Refuse("missing previous scan: need two "
+                     "outputs/phase1_scan_<asOf>.json files for "
+                     "changes-data.json")
+    prev_path, curr_path = files[-2], files[-1]
+    prev, curr = load(prev_path), load(curr_path)
+    P = {r["symbol"]: r for r in prev["results"]}
+    C = {r["symbol"]: r for r in curr["results"]}
+    both = sorted(set(P) & set(C))
+
+    def min8(rows):
+        return {s for s, r in rows.items()
+                if r["minervini"]["passed_count"] >= 8}
+
+    def pat_active(rows):
+        return {s for s, r in rows.items()
+                if r["pat"]["state"] in
+                ("candidate", "weak_breakout", "confirmed",
+                 "confirmed_breakout")}
+
+    def chart_primary(r):
+        prim = (r.get("chartPat") or {}).get("primary")
+        return (prim["pattern"], prim["status"]) if prim else None
+
+    pat_transitions = []
+    chart_transitions = []
+    can_transitions = {k: [] for k in "CANSLIM"}
+    rs_movers = []
+    for s in both:
+        a, b = P[s], C[s]
+        pa = (a["pat"]["pattern"], a["pat"]["state"])
+        pb = (b["pat"]["pattern"], b["pat"]["state"])
+        if pa != pb:
+            pat_transitions.append(
+                {"symbol": s, "from": list(pa), "to": list(pb)})
+        ca, cb = chart_primary(a), chart_primary(b)
+        if ca != cb:
+            chart_transitions.append(
+                {"symbol": s,
+                 "from": list(ca) if ca else None,
+                 "to": list(cb) if cb else None})
+        for k in "CANSLIM":
+            ra = a["can_slim"]["rules"].get(k, "unknown")
+            rb = b["can_slim"]["rules"].get(k, "unknown")
+            if ra != rb:
+                can_transitions[k].append(
+                    {"symbol": s, "from": ra, "to": rb})
+        ra = (a.get("rs") or {}).get("rating")
+        rb = (b.get("rs") or {}).get("rating")
+        if ra is not None and rb is not None and ra != rb:
+            rs_movers.append({"symbol": s, "from": ra, "to": rb,
+                              "delta": rb - ra})
+    rs_movers.sort(key=lambda x: (-abs(x["delta"]), x["symbol"]))
+
+    def count(rows, fn):
+        return sum(1 for r in rows.values() if fn(r))
+
+    summary = {
+        "universePrev": len(P), "universeCurr": len(C),
+        "minervini8Prev": len(min8(P)), "minervini8Curr": len(min8(C)),
+        "patActivePrev": len(pat_active(P)),
+        "patActiveCurr": len(pat_active(C)),
+        "chartPrimaryCandidatePrev": count(
+            P, lambda r: (chart_primary(r) or (None, None))[1] == "candidate"),
+        "chartPrimaryCandidateCurr": count(
+            C, lambda r: (chart_primary(r) or (None, None))[1] == "candidate"),
+        "chartPrimaryConfirmedPrev": count(
+            P, lambda r: (chart_primary(r) or (None, None))[1] == "confirmed"),
+        "chartPrimaryConfirmedCurr": count(
+            C, lambda r: (chart_primary(r) or (None, None))[1] == "confirmed"),
+        "candleNamesPrev": prev.get("candleSignalNames"),
+        "candleNamesCurr": curr.get("candleSignalNames"),
+    }
+    data = {
+        "version": "muse.scan_changes.v1",
+        "prevAsOf": prev["asOf"], "currAsOf": curr["asOf"],
+        "prevSource": prev_path.name, "currSource": curr_path.name,
+        "note": ("Descriptive transitions between the two embedded "
+                 "engine scans. CAN SLIM letters are scan-time "
+                 "embedded values (I unknown in both; enforced I is "
+                 "panel-side and not diffed). Universe in/out is "
+                 "constituent change, not a signal."),
+        "summary": summary,
+        "universeAdded": sorted(set(C) - set(P)),
+        "universeRemoved": sorted(set(P) - set(C)),
+        "minervini8Entered": sorted(min8(C) - min8(P)),
+        "minervini8Left": sorted(min8(P) - min8(C)),
+        "patActiveEntered": sorted(pat_active(C) - pat_active(P)),
+        "patActiveLeft": sorted(pat_active(P) - pat_active(C)),
+        "patTransitions": pat_transitions,
+        "chartTransitions": chart_transitions,
+        "canSlimTransitions": can_transitions,
+        "rsMovers": rs_movers[:20],
+    }
+    return data, f"outputs/{prev_path.name} -> outputs/{curr_path.name}"
+
+
 # ---------------------------------------------------------------- stubs (CI)
 STUB_NOTE = "STUB (CI only, no market data) - regenerate with scripts/panel-reseed.py --write"
 
@@ -716,6 +865,14 @@ def stubs():
                                             "note": STUB_NOTE}, "rows": {}},
         "institutional-data.json": {"source": STUB_NOTE, "tickers": {},
                                     "unknown": [], "quarantined": []},
+        "changes-data.json": {"version": "STUB", "prevAsOf": "STUB",
+                              "currAsOf": "STUB", "note": STUB_NOTE,
+                              "summary": {}, "universeAdded": [],
+                              "universeRemoved": [],
+                              "minervini8Entered": [], "minervini8Left": [],
+                              "patActiveEntered": [], "patActiveLeft": [],
+                              "patTransitions": [], "chartTransitions": [],
+                              "canSlimTransitions": {}, "rsMovers": []},
     }
 
 
@@ -783,6 +940,7 @@ def regenerate():
     ownership, own_src = build_ownership(existing["ownership-data.json"])
     pattern, pat_src = build_pattern_scan(existing["pattern-scan-data.json"])
     challenger, ic_src = build_i_challenger()
+    changes, changes_src = build_changes()
     return {
         "scan-data.json": (scan, f"outputs/{scan_src}"),
         "charts.json": (charts, charts_src),
@@ -791,6 +949,7 @@ def regenerate():
         "ownership-data.json": (ownership, own_src),
         "pattern-scan-data.json": (pattern, pat_src),
         "i-challenger-data.json": (challenger, ic_src),
+        "changes-data.json": (changes, changes_src),
     }, existing
 
 
