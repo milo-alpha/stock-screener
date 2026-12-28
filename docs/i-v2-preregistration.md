@@ -81,3 +81,43 @@ market-wide comparable panel) and a single aggregate cutoff
 (2026-11-30) for all periods — these are shadow diagnostic
 slices, NOT the PIT evaluation pairs this protocol requires
 for promotion. No threshold was tuned on these outcomes.
+
+## Primary challenger shadow + audit (2026-12-28, Karlos go-ahead)
+
+Sol/Neon consensus after auditing the frozen-v2 slice: fail is
+not missing data (unknown 5/518); the binding constraint is the
+second full magnitude hurdle. Of 170 one-pair fails, 117 passed
+the prior pair and failed the latest (sponsorship fading), 53
+passed the latest and failed the prior. All 52 v1-pass ->
+v2-fail names passed the latest pair; 25 had a negative prior
+gain (reversal) and 27 a positive gain below the hurdle
+(accumulation). Frozen v2 rejects both alike.
+
+Sole primary challenger, frozen here before evaluation:
+`i.broadening_latest_prior_positive.v2c` = latest pair full v1
+broadening (H1 >= 20, gain >= max(5, ceil(5% of H0))) AND prior
+pair matched gain strictly > 0; unknown handling identical to
+frozen v2. Shadow only, never gates; I v1 byte-unchanged.
+Capped prior hurdles {0,1,2,3,5}% of prior holders (ceil, no
+minimum-5 floor, no prior H>=20) are a preregistered sensitivity
+grid, diagnostic only — no cap may be cherry-picked for
+promotion. The motivating slice is development evidence; it
+cannot validate or tune the challenger.
+
+Measured shadow (`i-challenger-shadow`, run
+iv2chal-a1bb48b0ef2fddc1): slice to 2026-06-30 challenger
+pass 103 / fail 404 / unknown 11 (frozen v2 60/447/11);
+slice to 2026-09-30 pass 67 / fail 446 / unknown 5 (frozen v2
+40/473/5). Sensitivity pass counts latest slice by cap
+0/1/2/3/5%: 67/60/53/50/40, monotonic. Migration latest:
+v1->challenger pass->pass 66, pass->fail 25 (the prior-negative
+reversals), pass->unknown 1; frozen-v2->challenger fail->pass
+27 (the positive-below-hurdle accumulators), pass->pass 40.
+Audit cells (sign x distance-to-hurdle x prior-holder band)
+reconcile to 170 and 52; sparse cells n<5 flagged.
+
+Limits unchanged: universe-scoped panel, single cutoff
+2026-11-30, NOT PIT evaluation pairs. Promotion still requires
+the protocol above (PIT pairs, prospective rollovers, rollback,
+Karlos approval). Panel shows dated pair results in expandable
+13F detail only; no row badge, composite, or live-count change.

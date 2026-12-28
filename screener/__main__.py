@@ -64,6 +64,13 @@ def main():
     sub.add_parser("i-v2-shadow",
                    help="I v2 candidate shadow ledger + v1 "
                         "migration (never gates)")
+    chal = sub.add_parser(
+        "i-challenger-shadow",
+        help="I v2 primary challenger shadow + audit + "
+             "capped-hurdle sensitivity (never gates)")
+    chal.add_argument("--out", default=None,
+                      help="also write full JSON incl. "
+                           "latestRows to this path")
     bp = sub.add_parser("sec13f-backfill-plan",
                         help="H2 eight-quarter 13F backfill plan")
     bp.add_argument("--latest-period", default=None)
@@ -544,7 +551,8 @@ def main():
         return
     if args.cmd in ("ownership-distribution",
                     "ownership-adviser-mapping",
-                    "ownership-conflict-pack", "i-v2-shadow"):
+                    "ownership-conflict-pack", "i-v2-shadow",
+                    "i-challenger-shadow"):
         from .storage import connect
         from .storage.clock import system_clock
         if args.cmd == "ownership-distribution":
@@ -573,6 +581,19 @@ def main():
         elif args.cmd == "ownership-conflict-pack":
             from .conflict_audit_pack import build_pack
             out = build_pack(connect(), system_clock)
+        elif args.cmd == "i-challenger-shadow":
+            from .i_challenger_shadow import \
+                compute_challenger_shadow
+            out = compute_challenger_shadow(
+                connect(), system_clock)
+            if args.out:
+                Path(args.out).parent.mkdir(
+                    parents=True, exist_ok=True)
+                Path(args.out).write_text(
+                    json.dumps(out, ensure_ascii=False),
+                    encoding="utf-8")
+            out = {k: v for k, v in out.items()
+                   if k != "latestRows"}
         else:
             from .i_v2_shadow import compute_v2_shadow
             out = compute_v2_shadow(connect(), system_clock)
