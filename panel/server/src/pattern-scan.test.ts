@@ -68,14 +68,17 @@ describe("pattern scan grid", () => {
 });
 
 describe("per-stock RR summary", () => {
-  test("MMM best active is the forming double bottom, RR 1.0 by construction", () => {
+  test("MMM best active is the confirmed ABCD (v4), best RR stays the forming double bottom at RR 1.0 by construction", () => {
     const s = patternSummaryFor("MMM");
     expect(s.unknownReason).toBeNull();
-    expect(s.bestActive?.pattern).toBe("DOUBLE_BOTTOM");
-    expect(s.bestActive?.rr).toBe(1);
-    expect(s.bestActive?.entry).toBe(194.5);
-    expect(s.bestActive?.stop).toBe(175.73);
-    expect(s.bestActive?.target).toBe(213.27);
+    expect(s.bestActive?.pattern).toBe("ABCD_BULLISH");
+    expect(s.bestActive?.status5).toBe("confirmed");
+    expect(s.bestActive?.rr).toBe(0.807);
+    expect(s.bestActive?.entry).toBe(185.23);
+    expect(s.bestActive?.stop).toBe(173.747);
+    expect(s.bestActive?.target).toBe(194.5);
+    expect(s.bestRr?.pattern).toBe("DOUBLE_BOTTOM");
+    expect(s.bestRr?.rr).toBe(1);
   });
 
   test("NVDA has no active known-RR pattern: unknown with reason, not zero", () => {

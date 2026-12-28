@@ -1,6 +1,7 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
+import { InfoButton } from "./dialog";
 
 // Pattern Scan grid + per-stock RR (2026-12-28). Layout borrows the
 // reference image's tile grid / timeframe / status / similarity
@@ -57,47 +58,6 @@ export function rrSummaryText(s: Stock): string {
   return `RR ${fmtRR(b.rr)} · ${b.nameZh}（${TF_ZH[b.timeframe] ?? b.timeframe}·${STATUS5_ZH[b.status5] ?? b.status5}）`;
 }
 
-function InfoDot({ title, children }: { title: string; children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <button
-        type="button"
-        aria-label={`說明：${title}`}
-        aria-haspopup="dialog"
-        onClick={(e) => {
-          e.stopPropagation();
-          setOpen(true);
-        }}
-        className="relative inline-flex h-6 w-6 min-h-6 shrink-0 items-center justify-center rounded-full border border-[var(--border)] bg-white align-middle text-[13px] font-bold leading-none text-[var(--dim)] after:absolute after:-inset-2 after:content-['']"
-      >
-        i
-      </button>
-      {open && (
-        <div className="fixed inset-0 z-50" role="dialog" aria-label={title}>
-          <div className="absolute inset-0 bg-black/35" onClick={() => setOpen(false)} />
-          <div className="absolute inset-x-4 bottom-6 mx-auto max-w-md rounded-2xl bg-white p-4 pb-safe shadow-2xl sm:bottom-auto sm:top-1/3">
-            <div className="flex items-start justify-between gap-3">
-              <h3 className="font-extrabold">{title}</h3>
-              <button
-                type="button"
-                aria-label={`關閉說明：${title}`}
-                onClick={() => setOpen(false)}
-                className="min-h-9 min-w-9 shrink-0 rounded-full border border-[var(--border)]"
-              >
-                ✕
-              </button>
-            </div>
-            <div className="mt-2 max-h-[60dvh] space-y-2 overflow-y-auto text-[13.5px] leading-relaxed text-[var(--dim)]">
-              {children}
-            </div>
-          </div>
-        </div>
-      )}
-    </>
-  );
-}
-
 // Simple line glyphs (schematic, not price data), coloured by direction.
 const GLYPH: Record<string, string> = {
   SYMMETRIC_TRIANGLE_BULLISH: "4,26 14,14 22,20 30,15 38,19 58,6",
@@ -137,6 +97,34 @@ const GLYPH: Record<string, string> = {
   HORIZONTAL_RESISTANCE: "4,24 16,10 28,22 40,10 52,21 60,26",
   TL_SUPPORT: "4,30 16,18 28,22 40,12 60,6",
   TL_RESISTANCE: "4,6 16,18 28,14 40,24 60,30",
+  BULL_PENNANT: "4,30 20,8 30,14 38,12 46,16 60,6",
+  BEAR_PENNANT: "4,6 20,28 30,22 38,24 46,20 60,30",
+  DIAMOND_TOP: "20,18 32,6 44,18 32,30 20,18 60,28",
+  DIAMOND_BOTTOM: "20,18 32,30 44,18 32,6 20,18 60,8",
+  HORN_TOP: "4,24 16,6 24,22 38,6 48,24 60,28",
+  HORN_BOTTOM: "4,12 16,30 24,14 38,30 48,12 60,8",
+  ASCENDING_SCALLOP: "4,10 14,26 28,30 42,24 54,12 60,8",
+  DESCENDING_SCALLOP: "4,26 14,10 28,6 42,12 54,24 60,28",
+  WOLFE_WAVE_BULLISH: "4,26 16,10 28,28 40,14 50,31 60,12",
+  WOLFE_WAVE_BEARISH: "4,10 16,26 28,8 40,22 50,5 60,24",
+  BARR_TOP: "4,26 20,20 34,16 46,5 54,18 60,24",
+  BARR_BOTTOM: "4,10 20,16 34,20 46,31 54,18 60,12",
+  BROADENING_RIGHT_ANGLED_ASCENDING: "4,22 24,22 44,22 12,14 52,6",
+  BROADENING_RIGHT_ANGLED_DESCENDING: "4,14 24,14 44,14 12,22 52,30",
+  BROADENING_WEDGE_ASCENDING: "4,24 24,16 44,8 12,28 52,20",
+  BROADENING_WEDGE_DESCENDING: "4,12 24,20 44,28 12,8 52,16",
+  COMPLEX_HEAD_SHOULDERS: "2,26 10,14 17,22 26,14 33,5 41,14 48,22 55,14 62,28",
+  COMPLEX_INVERSE_HEAD_SHOULDERS: "2,10 10,22 17,14 26,22 33,31 41,22 48,14 55,22 62,8",
+  ABCD_BULLISH: "4,8 18,26 32,14 46,28 60,12",
+  ABCD_BEARISH: "4,28 18,10 32,22 46,8 60,24",
+  GARTLEY_BULLISH: "4,8 16,28 28,16 38,22 48,29 60,12",
+  GARTLEY_BEARISH: "4,28 16,8 28,20 38,14 48,7 60,24",
+  BAT_BULLISH: "4,8 16,26 28,15 38,21 48,30 60,12",
+  BAT_BEARISH: "4,28 16,10 28,21 38,15 48,6 60,24",
+  BUTTERFLY_BULLISH: "4,10 16,28 28,16 38,23 50,32 60,14",
+  BUTTERFLY_BEARISH: "4,26 16,8 28,20 38,13 50,4 60,22",
+  CRAB_BULLISH: "4,12 16,26 28,17 38,22 50,33 60,14",
+  CRAB_BEARISH: "4,24 16,10 28,19 38,14 50,3 60,22",
 };
 
 function Glyph({ pattern, direction }: { pattern: string; direction: string }) {
@@ -230,9 +218,9 @@ export function PatternScanCard({
         <span className="ml-auto text-[12px] font-semibold tabular-nums text-[var(--dim)]">
           掃描 {d?.universeCount ?? 518} 檔 · {TF_ZH[tf]} · asOf {d?.asOf ?? "2026-12-21"}
         </span>
-        <InfoDot title="形態掃描說明">
+        <InfoButton title="形態掃描說明">
           <p>
-            形態引擎 muse.pattern_engine.v1（圖表形態 v3），日線／週線／月線由日線聚合，未完成嘅最後一期唔入偵測（週線去到上個完整週、月線去到上個月）。
+            形態引擎 muse.pattern_engine.v1（圖表形態 v4，65 個形態），日線／週線／月線由日線聚合，未完成嘅最後一期唔入偵測（週線去到上個完整週、月線去到上個月）。
             1H／4H 未有即市數據來源，標 unavailable，唔抓取、唔造數。
           </p>
           <p>
@@ -244,7 +232,7 @@ export function PatternScanCard({
             對稱形態形成中 RR = 1.00 係幾何構造，唔係訊號。計唔到就顯示未知同原因。偵測器重疊，計數係訊號數，唔係互斥分類；
             杯柄／島形反轉本快照 0 訊號，照列出嚟唔隱藏。參數未經前向驗證，非買入建議。
           </p>
-        </InfoDot>
+        </InfoButton>
       </h2>
 
       <div className="mt-3 space-y-2">
@@ -468,7 +456,7 @@ export function PatternRrSection({ stock: s }: { stock: Stock }) {
         <span className="rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
           描述性 · 非買入建議
         </span>
-        <InfoDot title="RR 說明">
+        <InfoButton title="RR 說明">
           <p>
             RR（風險回報比）= 量度目標距離 ÷ 止蝕距離。形成中入場 = 觸發價，剛突破／已確認入場 = 最後收市，止蝕 = 失效價。
             對稱形態（雙底／雙頂／頭肩）形成中 RR = 1.00 係幾何構造，唔係訊號。
@@ -478,7 +466,7 @@ export function PatternRrSection({ stock: s }: { stock: Stock }) {
             Best RR = RR 最高嗰個，兩者分開列，唔用窄止蝕 cherry-pick。相似度係幾何契合，唔係勝率。
             計唔到 RR 就顯示未知同原因。1H／4H 未有即市來源。
           </p>
-        </InfoDot>
+        </InfoButton>
       </h3>
       {best ? (
         <ul className="mt-2 space-y-2">
