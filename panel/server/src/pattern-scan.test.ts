@@ -14,22 +14,26 @@ describe("pattern scan grid", () => {
   test("meta + catalog keeps mainstream zero-hit detectors", () => {
     expect(PATTERN_SCAN_META.asOf).toBe("2026-12-21");
     expect(PATTERN_SCAN_META.universeCount).toBe(518);
-    expect(PATTERN_SCAN_META.stocksWithBestActive).toBe(493);
+    expect(PATTERN_SCAN_META.stocksWithBestActive).toBe(495);
     const keys = PATTERN_CATALOG.map((c) => c.pattern);
     expect(keys).toContain("CUP_HANDLE");
     expect(keys).toContain("ISLAND_REVERSAL_TOP");
     expect(keys).toContain("SYMMETRIC_TRIANGLE_BULLISH");
     expect(keys).toContain("HORIZONTAL_SUPPORT");
     expect(keys).toContain("TL_RESISTANCE");
-    expect(keys.length).toBe(37);
+    expect(keys).toContain("BULL_PENNANT");
+    expect(keys).toContain("DIAMOND_TOP");
+    expect(keys).toContain("GARTLEY_BULLISH");
+    expect(keys).toContain("WOLFE_WAVE_BEARISH");
+    expect(keys).toContain("COMPLEX_HEAD_SHOULDERS");
+    expect(keys.length).toBe(65);
   });
 
   test("daily all-status quality>=0 counts match engine totals", () => {
     const r = patternScan({ timeframe: "daily", status: "all", minQuality: 0, pattern: null });
     expect(r.unavailable).toBe(false);
-    // Engine counts_pattern_timeframe_status daily: forming 1735 +
-    // just_breakout 46 + confirmed 127 + extended 98 + expired 147.
-    expect(r.totalSignals).toBe(2153);
+    // Engine v4 daily signals total (old-pattern counts parity vs v3).
+    expect(r.totalSignals).toBe(2584);
     const byKey = new Map(r.counts.map((c) => [c.pattern, c.count]));
     expect(byKey.get("CUP_HANDLE")).toBe(0);
     expect(byKey.get("ISLAND_REVERSAL_BOTTOM")).toBe(0);
@@ -49,7 +53,7 @@ describe("pattern scan grid", () => {
     }
     const just = patternScan({ timeframe: "weekly", status: "just_breakout", minQuality: 50, pattern: null });
     expect(just.totalSignals).toBeGreaterThan(0);
-    expect(just.totalSignals).toBeLessThanOrEqual(38);
+    expect(just.totalSignals).toBeLessThanOrEqual(60);
   });
 
   test("1H/4H unavailable, zero counts, never fabricated", () => {

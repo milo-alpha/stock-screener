@@ -1,6 +1,6 @@
 // Pattern Scan + per-stock RR (2026-12-28): trimmed embedded copy of
 // engine output ~/workspace/stock-screener/outputs/pattern-scan.json
-// (muse.pattern_engine.v1 / muse.chart_patterns.v3, asOf 2026-12-21,
+// (muse.pattern_engine.v1 / muse.chart_patterns.v4, asOf 2026-12-21,
 // 518 stocks, daily/weekly/monthly). Descriptive geometry only:
 // detectors unvalidated, quality 0-100 is geometric fit (NOT a win
 // probability), RR is level arithmetic (entry/trigger, stop, measured
