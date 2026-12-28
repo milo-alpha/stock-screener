@@ -84,7 +84,9 @@ def main():
             ("conflict-audit-import",
              "import reviewer/adjudicator labels JSON"),
             ("prospectus-signoff-import",
-             "import prospectus signoff JSON")):
+             "import prospectus signoff JSON"),
+            ("prospectus-batch2-signoff-import",
+             "import prospectus batch2 signoff JSON")):
         _p = sub.add_parser(_name, help=_help)
         _p.add_argument("path")
         _p.add_argument("--kind", default="reviewer")
@@ -92,6 +94,8 @@ def main():
                    help="audit agreement/precision checkpoint")
     sub.add_parser("prospectus-pilot",
                    help="10-series prospectus mandate pilot")
+    sub.add_parser("prospectus-batch2",
+                   help="next-40 prospectus mandate batch")
     bp = sub.add_parser("sec13f-backfill-plan",
                         help="H2 eight-quarter 13F backfill plan")
     bp.add_argument("--latest-period", default=None)
@@ -578,7 +582,9 @@ def main():
                     "conflict-audit-import",
                     "conflict-audit-checkpoint",
                     "prospectus-pilot",
-                    "prospectus-signoff-import"):
+                    "prospectus-signoff-import",
+                    "prospectus-batch2",
+                    "prospectus-batch2-signoff-import"):
         from .storage import connect
         from .storage.clock import system_clock
         if args.cmd == "ownership-distribution":
@@ -635,6 +641,14 @@ def main():
                 out = AP.audit_checkpoint(conn, system_clock)
             elif args.cmd == "prospectus-pilot":
                 out = AP.run_prospectus_pilot(conn, system_clock)
+            elif args.cmd == "prospectus-batch2":
+                out = AP.run_prospectus_batch2(conn, system_clock)
+            elif args.cmd == "prospectus-batch2-signoff-import":
+                out = AP.import_signoffs(
+                    conn, system_clock,
+                    json.loads(Path(args.path).read_text()),
+                    out="outputs/prospectus-batch2.json",
+                    table="prospectus_batch2_signoffs")
             else:
                 out = AP.import_signoffs(
                     conn, system_clock,

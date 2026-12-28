@@ -7,7 +7,9 @@
    back to the 120 frame for precision/recall estimates.
 2. 10-series prospectus mandate pilot (5 suspected index + 5
    suspected active, largest eligible direct-holdings contribution,
-   conventional open-end). Mandate evidence ONLY from an effective
+   conventional open-end) + batch2 next-40 expansion (remaining
+   12 suspected index -- pool exhausted -- + next 28 suspected
+   active; queue frozen before reading). Mandate evidence ONLY from an effective
    prospectus covering the observation period, filed by the cutoff;
    N-CEN IS_INDEX is corroboration for selection, never evidence.
    No manager mandate is inferred. Supported requires two signoffs.
@@ -297,9 +299,17 @@ def audit_checkpoint(conn, clock,
 OBS_PERIOD = "2026-09-30"
 CUTOFF = "2026-11-30"
 _EXCLUDE = ("ETF", "EXCHANGE-TRADED", "EXCHANGE TRADED")
+BATCH2_SIZE = 40
+BATCH2_INDEX_QUOTA = 20
 
 
-def select_pilot_series(conn):
+def _ranked_series(conn):
+    """Eligible conventional open-end series ranked by direct-
+    holdings contribution (universe-CUSIP value) at OBS_PERIOD,
+    split into suspected-index / suspected-active pools. Suspicion
+    is selection only: explicit index name (mandate_bucket) and/or
+    N-CEN IS_INDEX=Y for index; unclassified, not N-CEN-index and
+    no 'index' in name for active. N-CEN never creates a label."""
     base = """
       SELECT h.series_id,s.registrant_cik,s.registrant_name,
              s.series_name,s.mandate_bucket,
@@ -310,18 +320,66 @@ def select_pilot_series(conn):
       WHERE h.period_end=? GROUP BY h.series_id
       HAVING SUM(h.value_usd)>0 ORDER BY SUM(h.value_usd) DESC"""
     rows = conn.execute(base, (OBS_PERIOD,)).fetchall()
+
     def conventional(r):
         name = (r[3] or "").upper()
         reg = (r[2] or "").upper()
         return not any(x in name or x in reg for x in _EXCLUDE) \
             and "QQQ" not in name
     index = [r for r in rows if conventional(r) and
-             (r[4] == "index_tracking" or r[5] == "Y")][:5]
+             (r[4] == "index_tracking" or r[5] == "Y")]
     active = [r for r in rows if conventional(r)
               and r[4] == "unclassified" and r[5] != "Y"
-              and "INDEX" not in (r[3] or "").upper()][:5]
-    return ([("suspected_index", r) for r in index]
-            + [("suspected_active", r) for r in active])
+              and "INDEX" not in (r[3] or "").upper()]
+    return index, active
+
+
+def select_pilot_series(conn):
+    index, active = _ranked_series(conn)
+    return ([("suspected_index", r) for r in index[:5]]
+            + [("suspected_active", r) for r in active[:5]])
+
+
+def select_batch2_series(conn):
+    """Next batch after the pilot, frozen before reading any
+    batch-2 prospectus: suspected-index ranks 6..25 and
+    suspected-active from rank 6, by contribution. The eligible
+    conventional suspected-index pool has only 17 series in total,
+    so ranks 6..17 (12 series, pool exhausted -- a census of the
+    remainder, ETFs stay excluded as in the pilot) plus the next
+    28 suspected-active series make the bounded 40. Returns
+    (selected, queue_meta); selected entries are
+    (suspicion, rank_in_pool, row)."""
+    index, active = _ranked_series(conn)
+    idx = index[5:5 + BATCH2_INDEX_QUOTA]
+    act = active[5:5 + (BATCH2_SIZE - len(idx))]
+    selected = ([("suspected_index", 6 + i, r)
+                 for i, r in enumerate(idx)]
+                + [("suspected_active", 6 + i, r)
+                   for i, r in enumerate(act)])
+    queue = [(s, rank, r[0]) for s, rank, r in selected]
+    meta = {
+        "selectionRule": (
+            "next series after 10-series pilot by direct-holdings "
+            "contribution at 2026-09-30, conventional open-end "
+            "(ETF/QQQ excluded as pilot); suspected index = "
+            "explicit index name and/or N-CEN IS_INDEX=Y "
+            "(corroboration only), suspected active = unclassified "
+            "and not N-CEN-index and no index in name; queue "
+            "frozen before reading any batch-2 prospectus"),
+        "batchSize": len(selected),
+        "suspectedIndexQuota": BATCH2_INDEX_QUOTA,
+        "suspectedIndexEligiblePool": len(index),
+        "suspectedIndexTaken": len(idx),
+        "suspectedIndexPoolExhausted": len(idx) < BATCH2_INDEX_QUOTA,
+        "suspectedActiveEligiblePool": len(active),
+        "suspectedActiveTaken": len(act),
+        "queueHash": hashlib.sha256(
+            json.dumps(queue).encode()).hexdigest(),
+        "queue": [{"suspicion": s, "rankInPool": rank,
+                   "seriesId": sid} for s, rank, sid in queue],
+    }
+    return selected, meta
 
 
 def _fetch(url, ua):
@@ -341,92 +399,249 @@ def _strip(text):
     text = re.sub(r"(?is)<ix:header.*?</ix:header>", " ", text)
     text = re.sub(r"(?is)<(script|style).*?</\1>", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
-    return re.sub(r"\s+", " ", html.unescape(text))
+    # Drop (R)/(TM) symbols: 'MFS (R) Research Fund' must anchor
+    # as the exact series name.
+    text = html.unescape(text).replace("\u00ae", "") \
+        .replace("\u2122", "")
+    return re.sub(r"\s+", " ", text)
+
+
+def _name_variants(series_name):
+    """(variant, weight) anchor spellings for the exact series.
+    Full-name variants outrank the drop-first-word variant, which
+    is only used when >=3 tokens remain (a generic remainder like
+    'growth fund' / 'fund' could anchor on another series)."""
+    base = series_name.lower()
+    stripped = re.sub(r"\s+(inc\.?|corp\.?|co\.)$", "", base)
+    forms = {base, stripped,
+             base.replace("u.s.", "us"),
+             base.replace("u.s. ", "us "),
+             base.replace("-", " "),
+             base.replace("large cap", "large-cap")
+                 .replace("mid cap", "mid-cap")
+                 .replace("small cap", "small-cap"),
+             base.replace("u.s.", "us")
+                 .replace("large cap", "large-cap")
+                 .replace("mid cap", "mid-cap")
+                 .replace("small cap", "small-cap"),
+             re.sub(r"[.,®™()]", "", base),
+             base.replace("&", "and")}
+    variants = [(v, 2) for v in sorted(forms) if v.strip()]
+    no_fund = re.sub(r"\s+fund$", "", stripped)
+    if no_fund != stripped and len(no_fund.split()) >= 2 \
+            and len(no_fund) >= 12:
+        variants.append((no_fund, 1))
+    rest = " ".join(base.split()[1:])
+    if len(rest.split()) >= 3:
+        variants.append((rest, 0))
+        variants.append((rest.replace("-", " "), 0))
+    return variants
+
+
+_INDEX_RE = re.compile(
+    r"(seeks? to (track|replicate)|seek to track|"
+    r"passively managed|passive management strategy|"
+    r"indexing investment approach|index investment approach|"
+    r"tracks? the performance of|correspond[^.]{0,160}index|"
+    r"attempts to replicate[^.]{0,60}index|"
+    r"replicates? the (performance|composition)|"
+    r"mirrors? the (performance|composition) of[^.]{0,60}index)",
+    re.I)
+_ACTIVE_RE = re.compile(
+    r"(actively managed|actively manages|"
+    r"employs an active management|"
+    r"active management (approach|strategy|style)|"
+    r"seeks? to outperform|"
+    r"portfolio managers? (select|choose))", re.I)
+
+
+def classify_prospectus_detailed(text, series_name,
+                                 other_series_names=()):
+    """Section-scoped: windows after exact series-name anchors
+    only, so a combined prospectus cannot borrow another series'
+    mandate. No anchor -> unclassified (never classify from the
+    document head). Earliest explicit mandate language in the
+    best-scored anchored window wins. Returns (disposition,
+    excerpt, wrong_series_check)."""
+    low = text.lower()
+    windows = []
+    for variant, weight in _name_variants(series_name):
+        # End word-boundary: 'oakmark fund' must not anchor on
+        # 'Oakmark funds' in another series' summary prospectus.
+        for m in re.finditer(re.escape(variant) + r"(?![a-z0-9])",
+                             low):
+            w = text[m.start():m.start() + 5000]
+            toc = bool(re.match(r"^[^0-9]{0,80}\s\d{1,3}\s", w))
+            windows.append((weight, m.start(), variant, w, toc))
+    check = {"exactSeriesAnchorFound": bool(windows),
+             "anchorVariant": None, "anchorOffsetInDocument": None,
+             "mandatePhrase": None, "mandateOffsetAfterAnchor": None,
+             "competingSeriesBeforeMandate": [],
+             "wrongSeriesRisk": not windows}
+    if not windows:
+        return "unclassified", text[:600], check
+
+    def usable_hits(w):
+        """Earliest non-historical, non-generic mandate hit.
+        Historical ('Prior to 2016, the Fund employed an active
+        management strategy'), negated ('not actively managed')
+        and generic ('actively managed funds are subject...',
+        'may be actively managed') language is not evidence of
+        this series' current mandate."""
+        hits = []
+        for disp, rx in (("supported_index", _INDEX_RE),
+                         ("supported_active", _ACTIVE_RE)):
+            for hit in rx.finditer(w):
+                before = w[max(0, hit.start() - 160):hit.start()]
+                after = w[hit.end():hit.end() + 12].lower()
+                if re.search(r"(prior to|formerly|previously|"
+                             r"until)\b[^.]{0,90}$", before, re.I):
+                    continue
+                if re.search(r"\b(not|never|may be|might be)\s+$",
+                             before, re.I):
+                    continue
+                if hit.group(0).lower() == "actively managed" \
+                        and after.startswith(" funds"):
+                    continue
+                hits.append((hit.start(), disp, hit))
+                break
+        return min(hits) if hits else None
+
+    # Rank: objective-section language first (investment
+    # objective/goal near the anchor, hit close behind it), then
+    # earliest anchored window; TOC entries last. This stops a
+    # later continuation/risk/performance window outranking the
+    # series' own objective section in a combined prospectus.
+    own = series_name.lower()
+
+    def competing_before(variant, w, hit):
+        # Another series of the same registrant named between
+        # this anchor and the mandate phrase could mean the
+        # language belongs to that series (cover-list / TOC
+        # anchors in a combined prospectus).
+        between = w[len(variant):hit.start()].lower()
+        out = []
+        for other in other_series_names:
+            o = (other or "").lower()
+            if len(o) < 12 or o == own or o in own or own in o:
+                continue
+            if o in between or o.replace("-", " ") in between:
+                out.append(other)
+            if len(out) >= 5:
+                break
+        return out
+
+    ranked = []
+    for weight, offset, variant, w, toc in windows:
+        found = usable_hits(w)
+        if not found:
+            continue
+        hit_off, disp, hit = found
+        head = w[:1800].lower()
+        objective = ("investment objective" in head
+                     or "investment goal" in head) \
+            and hit_off <= 3000
+        tier = 2 if toc else 0 if objective else 1
+        competing = competing_before(variant, w, hit)
+        ranked.append((bool(competing), tier, offset, -weight,
+                       variant, w, disp, hit, competing))
+    if ranked:
+        ranked.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        _comp, _tier, offset, _nw, variant, w, disp, hit, \
+            competing = ranked[0]
+        check.update({
+            "anchorVariant": variant,
+            "anchorOffsetInDocument": offset,
+            "mandatePhrase": hit.group(0),
+            "mandateOffsetAfterAnchor": hit.start(),
+            "competingSeriesBeforeMandate": competing,
+            "wrongSeriesRisk": bool(competing)})
+        excerpt = (w[:220] + " ... " +
+                   w[max(0, hit.start() - 150):hit.start() + 450])
+        return disp, excerpt, check
+    windows.sort(key=lambda x: (x[4], x[1], -x[0]))
+    _weight, offset, variant, w, _toc = windows[0]
+    check.update({"anchorVariant": variant,
+                  "anchorOffsetInDocument": offset,
+                  "wrongSeriesRisk": False})
+    return "unclassified", w[:600], check
 
 
 def classify_prospectus(text, series_name):
-    """Section-scoped: windows after series-name mentions only, so a
-    combined prospectus cannot borrow another series' mandate."""
+    disp, excerpt, _check = classify_prospectus_detailed(
+        text, series_name)
+    return disp, excerpt
+
+
+_SUPPLEMENT_RE = re.compile(
+    r"(supplement dated|this supplement|retain this supplement|"
+    r"supplement to the [^.]{0,80}prospectus)", re.I)
+
+
+def _is_supplement(text, variants):
+    """Sticker/supplement filings amend a base prospectus and
+    usually state no mandate; they must not pre-empt the base
+    summary/statutory prospectus as evidence document."""
     low = text.lower()
-    variants = [series_name.lower(),
-                series_name.lower().replace("u.s.", "us"),
-                series_name.lower().replace("u.s. ", "us "),
-                series_name.lower().replace("u.s.", "us")
-                .replace("large cap", "large-cap")
-                .replace("mid cap", "mid-cap"),
-                " ".join(series_name.lower().split()[1:])]
-    windows = []
+    head = low[:4000]
+    if _SUPPLEMENT_RE.search(head):
+        return True
     for v in variants:
-        for m in re.finditer(re.escape(v), low):
-            w = text[m.start():m.start() + 5000]
-            # Series-summary sections name the series then state
-            # its objective; TOC entries (name + page number) and
-            # other series' sections must not borrow mandate text.
-            score = 0
-            head = w[:400].lower()
-            if "investment objective" in head:
-                score += 2
-            if "fund summary" in head:
-                score += 1
-            if re.match(r"^[^0-9]{0,80}\s\d{1,3}\s", w):
-                score -= 3  # TOC entry: name + page number
-            windows.append((score, w))
-    windows = [w for _s, w in sorted(
-        windows, key=lambda x: -x[0])]
-    if not windows:
-        windows = [text[:9000]]
-    index_re = re.compile(
-        r"(seeks? to (track|replicate)|seek to track|"
-        r"passively managed|passive management strategy|"
-        r"indexing investment approach|index investment approach|"
-        r"tracks? the performance of|correspond[^.]{0,160}index|"
-        r"attempts to replicate[^.]{0,60}index)",
-        re.I)
-    active_re = re.compile(
-        r"(actively managed|employs an active management|"
-        r"active management approach|seeks? to outperform|"
-        r"portfolio managers? (select|choose))", re.I)
-    best = ("unclassified", windows[0][:600])
-    for w in windows:
-        ip, ap = index_re.search(w), active_re.search(w)
-        # Earliest mandate language in the series section wins;
-        # later generic risk disclosure must not veto it.
-        if ip and (not ap or ip.start() < ap.start()):
-            return "supported_index", (w[:220] + " ... " +
-                w[max(0, ip.start()-150):ip.start()+450])
-        if ap and (not ip or ap.start() < ip.start()):
-            return "supported_active", (w[:220] + " ... " +
-                w[max(0, ap.start()-150):ap.start()+450])
-    return best
+        i = low.find(v)
+        if i >= 0 and _SUPPLEMENT_RE.search(low[i:i + 900]):
+            return True
+    return False
 
 
-def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
-                         out="outputs/prospectus-pilot.json"):
-    import os
-    ua = ua or os.environ.get(
-        "SCREENER_SEC_UA",
-        "Muse stock-screener research milom@muse.ai")
-    selected = select_pilot_series(conn)
+def _has_heading_anchor(text, variants):
+    """True if an exact-series anchor looks like a title/section
+    heading (document head, or summary/objective markers nearby),
+    not a mere mention inside another series' prospectus (e.g.
+    Wellesley Income mentioned in a Target Maturity ETF summary,
+    or a series named only in an exhibit list)."""
+    low = text.lower()
+    for v in variants:
+        for m in re.finditer(re.escape(v) + r"(?![a-z0-9])", low):
+            off = m.start()
+            after = low[off:off + 700]
+            before = low[max(0, off - 250):off]
+            if off < 1500 or "fund summary" in before or any(
+                    k in after for k in (
+                        "summary prospectus", "fund summary",
+                        "investment objective", "investment goal")):
+                return True
+    return False
+
+
+def _run_prospectus(conn, clock, selected, ua, fetch, out,
+                    table, doc_meta):
+    """selected: [(suspicion, rank_or_None, row)]. Evidence only
+    from a prospectus filed in the year to OBS_PERIOD (filed
+    <=2026-09-30; a later filing cannot evidence that period),
+    naming the exact series; 497K preferred. The first anchored
+    candidate in priority order is the evidence document -- if it
+    has no explicit mandate language the series stays
+    unclassified rather than shopping later filings for a label.
+    Supplement/sticker filings are skipped in favour of the base
+    prospectus (fallback only if nothing else anchors)."""
     results = []
-    for suspicion, r in selected:
-        series_id, cik, reg_name, series_name, bucket, is_index, value = r
+    for suspicion, rank, r in selected:
+        series_id, cik, reg_name, series_name, bucket, is_index, \
+            value = r
         entry = {"seriesId": series_id, "registrantCik": cik,
                  "registrantName": reg_name, "seriesName": series_name,
-                 "suspicion": suspicion,
+                 "suspicion": suspicion, "rankInPool": rank,
                  "ncenIsIndexCorroborationOnly": is_index,
                  "holdingsValueUsd": value,
                  "observationPeriod": OBS_PERIOD, "cutoff": CUTOFF,
                  "disposition": "unclassified", "reason": None,
-                 "prospectus": None, "excerpt": None, "signoffs": []}
+                 "prospectus": None, "excerpt": None,
+                 "wrongSeriesCheck": None, "signoffs": []}
         try:
             subs = json.loads(fetch(
                 f"https://data.sec.gov/submissions/CIK{cik:010d}.json",
                 ua))
             recent = subs["filings"]["recent"]
-            # Effective interval must cover observation period:
-            # filed in the year up to period end (a prospectus
-            # filed after period end cannot evidence that period),
-            # summary prospectus 497K preferred over supplements.
             prio = {"497K": 0, "485BPOS": 1, "485APOS": 2, "497": 3}
             cands = []
             for i, form in enumerate(recent["form"]):
@@ -437,31 +652,71 @@ def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
                                   recent["accessionNumber"][i],
                                   recent["primaryDocument"][i]))
             cands.sort(key=lambda c: (c[0], [-ord(x) for x in c[1]]))
+
             def norm(x):
                 return re.sub(r"[^a-z0-9 ]", " ",
                               x.lower()).split()
-            probe = " ".join(norm(series_name)[:-1]
-                             if norm(series_name)[-1] == "fund"
-                             else norm(series_name))
+            tokens = norm(series_name)
+            while tokens and tokens[-1] in ("fund", "inc",
+                                            "corp", "co"):
+                tokens = tokens[:-1]
+            probe = " ".join(tokens)
+            variants = [v for v, _w in _name_variants(series_name)]
+            others = [row[0] for row in conn.execute(
+                "SELECT series_name FROM nport_series "
+                "WHERE registrant_cik=? AND series_id<>?",
+                (cik, series_id))]
             found = None
-            for _p, filed, form, accession, doc_name in cands[:80]:
+            supplement_fallback = None
+            mention_fallback = None
+            for _p, filed, form, accession, doc_name in cands[:120]:
                 url = ("https://www.sec.gov/Archives/edgar/data/"
                        f"{cik}/{accession.replace('-', '')}/{doc_name}")
                 text = _strip(fetch(url, ua))
                 time.sleep(0.15)
-                norm_text = " ".join(norm(text))
-                if probe in norm_text:
-                    found = (filed, form, accession, url, text)
-                    break
+                if probe not in " ".join(norm(text)):
+                    continue
+                low = text.lower()
+                if not any(re.search(re.escape(v) + r"(?![a-z0-9])",
+                                     low) for v in variants):
+                    continue  # names it loosely, no exact anchor
+                if _is_supplement(text, variants):
+                    if supplement_fallback is None:
+                        supplement_fallback = \
+                            (filed, form, accession, url, text)
+                    continue
+                if not _has_heading_anchor(text, variants):
+                    if mention_fallback is None:
+                        mention_fallback = \
+                            (filed, form, accession, url, text)
+                    continue
+                found = (filed, form, accession, url, text)
+                break
+            if found is None:
+                found = supplement_fallback or mention_fallback
             if not found:
-                entry["reason"] = "no_prospectus_naming_series_by_cutoff"
+                entry["reason"] = \
+                    "no_prospectus_naming_series_by_cutoff"
+                entry["wrongSeriesCheck"] = {
+                    "exactSeriesAnchorFound": False,
+                    "wrongSeriesRisk": True}
             else:
                 filed, form, accession, url, text = found
-                disp, excerpt = classify_prospectus(text, series_name)
+                disp, excerpt, check = \
+                    classify_prospectus_detailed(
+                        text, series_name, others)
+                check["headingAnchorFound"] = \
+                    _has_heading_anchor(text, variants)
+                if not check["headingAnchorFound"]:
+                    check["wrongSeriesRisk"] = True
                 entry.update({
                     "disposition": disp, "excerpt": excerpt,
-                    "prospectus": {"form": form, "filedDate": filed,
-                                   "accession": accession, "url": url},
+                    "wrongSeriesCheck": check,
+                    "prospectus": {
+                        "form": form, "filedDate": filed,
+                        "filedOnOrBefore2026-09-30":
+                            filed <= OBS_PERIOD,
+                        "accession": accession, "url": url},
                     "reason": None if disp != "unclassified" else
                     "no_explicit_mandate_language_near_series"})
         except Exception as exc:  # honest typed unknown
@@ -470,9 +725,9 @@ def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
     now = clock()
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute("DELETE FROM prospectus_pilot")
+        conn.execute(f"DELETE FROM {table}")
         conn.executemany(
-            "INSERT INTO prospectus_pilot VALUES (?,?,?,?,?,?,?)",
+            f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?)",
             [(e["seriesId"], e["suspicion"], e["disposition"],
               json.dumps(e, ensure_ascii=False), 0, None, now)
              for e in results])
@@ -480,14 +735,27 @@ def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
     except Exception:
         conn.execute("ROLLBACK")
         raise
+    by_suspicion = {}
+    for s in ("suspected_index", "suspected_active"):
+        pool = [e for e in results if e["suspicion"] == s]
+        by_suspicion[s] = {
+            "n": len(pool),
+            "supportedPreSignoff": sum(
+                1 for e in pool
+                if e["disposition"].startswith("supported")),
+            "dispositions": dict(Counter(
+                e["disposition"] for e in pool))}
     doc = {"status": "ok", "pilotSize": len(results),
-           "gate": ">=8/10 supported after two signoffs",
+           **doc_meta,
            "supportedPreSignoff": sum(
                1 for e in results
                if e["disposition"].startswith("supported")),
+           "bySuspicion": by_suspicion,
            "results": results,
            "note": "mandate evidence from prospectus only; "
-                   "no manager mandate inferred"}
+                   "N-CEN corroboration only; no manager "
+                   "mandate inferred; unclassified is honest, "
+                   "not guessed"}
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_text(json.dumps(doc, ensure_ascii=False, indent=1))
     return {k: v for k, v in doc.items() if k != "results"} | {
@@ -496,15 +764,45 @@ def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
                           e["reason"]) for e in results]}
 
 
+def _ua(ua):
+    import os
+    return ua or os.environ.get(
+        "SCREENER_SEC_UA",
+        "Muse stock-screener research milom@muse.ai")
+
+
+def run_prospectus_pilot(conn, clock, ua=None, fetch=_fetch,
+                         out="outputs/prospectus-pilot.json"):
+    selected = [(s, None, r) for s, r in select_pilot_series(conn)]
+    return _run_prospectus(
+        conn, clock, selected, _ua(ua), fetch, out,
+        "prospectus_pilot",
+        {"gate": ">=8/10 supported after two signoffs"})
+
+
+def run_prospectus_batch2(conn, clock, ua=None, fetch=_fetch,
+                          out="outputs/prospectus-batch2.json"):
+    selected, meta = select_batch2_series(conn)
+    return _run_prospectus(
+        conn, clock, selected, _ua(ua), fetch, out,
+        "prospectus_batch2",
+        {"batch": "prospectus_batch2_next40",
+         "gate": "supportedFinal per series requires two distinct "
+                 "signoff reviewers agreeing and no dissent; no "
+                 "aggregate gate (expansion batch)",
+         "queueFrozenBeforeReading": meta})
+
+
 def import_signoffs(conn, clock, doc,
-                    out="outputs/prospectus-pilot.json"):
+                    out="outputs/prospectus-pilot.json",
+                    table="prospectus_signoffs"):
     """doc {reviewer, verdicts:[{seriesId,agree,note}]}; supported
     only when two distinct reviewers agree with the disposition."""
     now = clock()
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.executemany(
-            "INSERT INTO prospectus_signoffs VALUES (?,?,?,?,?) "
+            f"INSERT INTO {table} VALUES (?,?,?,?,?) "
             "ON CONFLICT(series_id,reviewer) DO UPDATE SET "
             "agree=excluded.agree,note=excluded.note,"
             "updated_at=excluded.updated_at",
@@ -517,8 +815,7 @@ def import_signoffs(conn, clock, doc,
     pilot = json.loads(Path(out).read_text())
     signoffs = {}
     for series_id, reviewer, agree, note in conn.execute(
-            "SELECT series_id,reviewer,agree,note "
-            "FROM prospectus_signoffs"):
+            f"SELECT series_id,reviewer,agree,note FROM {table}"):
         signoffs.setdefault(series_id, []).append(
             {"reviewer": reviewer, "agree": bool(agree), "note": note})
     supported = 0
@@ -531,7 +828,14 @@ def import_signoffs(conn, clock, doc,
             and all(s["agree"] for s in e["signoffs"]))
         supported += e["supportedFinal"]
     pilot["supportedFinal"] = supported
-    pilot["gateMet"] = supported >= 8
+    pilot["supportedFinalBySuspicion"] = {
+        s: sum(1 for e in pilot["results"]
+               if e["suspicion"] == s and e["supportedFinal"])
+        for s in ("suspected_index", "suspected_active")}
+    if "gate" in pilot and pilot.get("batch") is None:
+        pilot["gateMet"] = supported >= 8
     Path(out).write_text(json.dumps(pilot, ensure_ascii=False, indent=1))
     return {"status": "ok", "supportedFinal": supported,
-            "gateMet": pilot["gateMet"], "out": out}
+            "supportedFinalBySuspicion":
+                pilot["supportedFinalBySuspicion"],
+            "gateMet": pilot.get("gateMet"), "out": out}

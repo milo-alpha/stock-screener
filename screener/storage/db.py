@@ -11,6 +11,20 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_DB = ROOT / "data" / "screener.db"
 
 MIGRATIONS = [
+    (16, """
+-- Prospectus mandate batch2 next-40 expansion (2026-12-28).
+-- Diagnostic/shadow; I v1 untouched; pilot tables unchanged.
+CREATE TABLE IF NOT EXISTS prospectus_batch2 (
+    series_id TEXT PRIMARY KEY, suspicion TEXT NOT NULL,
+    disposition TEXT NOT NULL, evidence_json TEXT NOT NULL,
+    supported_final INTEGER NOT NULL DEFAULT 0,
+    signoff_json TEXT, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS prospectus_batch2_signoffs (
+    series_id TEXT NOT NULL, reviewer TEXT NOT NULL,
+    agree INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (series_id, reviewer));
+"""),
     (15, """
 -- Items 1+2 (2026-12-28): blinded 30-case conflict audit +
 -- prospectus mandate pilot. Diagnostic/shadow; I v1 untouched.

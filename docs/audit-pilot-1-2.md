@@ -53,3 +53,53 @@ everything here diagnostic/shadow, no gate, no composite.
 - CLI: `prospectus-pilot`, `prospectus-signoff-import`.
   Output `outputs/prospectus-pilot.json` with accession, filed
   date, URL and excerpt per series.
+
+## 3. Prospectus mandate batch2: next 40 series (2026-12-28)
+
+- Queue frozen before reading any batch-2 prospectus (hash
+  `ad72bded2e9e3364bfab748642949184eea711f9a853859df36ff9fe8ef2aaf6`):
+  next by direct-holdings contribution at 2026-09-30, conventional
+  open-end as pilot. The eligible suspected-index pool has only
+  17 series in total, so a literal 20+20 was impossible without
+  admitting ETFs (excluded in the pilot); batch2 is therefore all
+  12 remaining suspected-index series (ranks 6-17, pool exhausted
+  -- a census of the remainder) + next 28 suspected-active
+  (ranks 6-33) = 40.
+- Evidence rules as pilot, hardened after excerpt review caught
+  real wrong-series/false-positive flaws (queue unchanged):
+  exact-series anchor with end word-boundary (`Oakmark Fund` no
+  longer anchors on "Oakmark funds" in the Oakmark Bond summary);
+  heading anchor required (Wellesley Income mentioned in a Target
+  Maturity ETF summary and Fidelity named only in an exhibit list
+  no longer count as evidence documents); supplement/sticker
+  filings skipped for the base prospectus; objective-section
+  windows outrank continuation/risk windows; historical
+  ("Prior to April 11, 2016, the Fund employed an active
+  management strategy" -- Calvert Global Water, actually index),
+  generic ("actively managed funds are subject...") and negated
+  language filtered; windows naming a competing series before
+  the mandate phrase deprioritised (Calvert combined-prospectus
+  cover list). Every evidence prospectus filed <=2026-09-30;
+  N-CEN corroboration only; no manager mandate inferred.
+- Pre-signoff result (`outputs/prospectus-batch2.json`):
+  supported 26/40. Suspected index (12): supported_index 9,
+  supported_active 1 (Gotham Index Plus -- objective is to
+  outperform the S&P 500, name suspicion wrong), unclassified 2
+  (Allspring Index Asset Allocation, Gotham Enhanced S&P 500
+  hybrid). Suspected active (28): supported_active 16,
+  unclassified 12 (no explicit mandate language in the anchored
+  section -- honest, not guessed; several are known active
+  managers whose summary prospectus simply never says so).
+  Wrong-series check: 0/40 flagged after hardening
+  (exact anchor + heading anchor + no competing series before
+  the mandate phrase in every accepted window).
+- Signoff: supportedFinal requires two distinct signoff agents
+  agreeing with no dissent. Packet for two independent agents:
+  `outputs/prospectus-batch2-signoff-packet.json`; import via
+  `prospectus-batch2-signoff-import`. Pending at commit time --
+  26/40 is pre-signoff, not supportedFinal.
+- CLI: `prospectus-batch2`, `prospectus-batch2-signoff-import`.
+  Pilot tables/output unchanged; note the hardened extractor
+  would now classify pilot series New Perspective Fund as
+  supported_active ("actively manages") -- pilot result stands
+  as recorded. I v1 unchanged; panel untouched.
