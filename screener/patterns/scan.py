@@ -13,7 +13,9 @@ from .triangles_wedges import triangle_channel_rectangle, wedge, broadening, bro
 from .channels_ranges import horizontal_sr, tl_sr
 from .exotic import pipe, island, diamond, horns, barr, wolfe_wave
 from .harmonics import harmonics
-from .dedupe import suppress_top_bottom, dedupe_harmonics
+from .dedupe import suppress_top_bottom_with_lineage, dedupe_harmonics
+from .counting import (COUNTING_CONTRACT_VERSION, canonical_pat_state,
+                       counting_spec)
 
 def evaluate_pattern(df, trend_ok, timeframe="daily"):
     """Full per-ticker pattern evaluation. trend_ok: Minervini 1,5,6 all pass.
@@ -56,6 +58,10 @@ def evaluate_pattern(df, trend_ok, timeframe="daily"):
     if not trend_ok and state in ("candidate", "confirmed", "weak_breakout"):
         state = "similar_not_uptrend"
         label = "結構相似，未處上升趨勢"
+    # Canonical state vocabulary owned by counting.py: the engine
+    # emits "confirmed", never the panel filter alias
+    # "confirmed_breakout" (accepted on input only).
+    state = canonical_pat_state(state)
     out = {**base, "pattern": c["pattern"], "state": state, "label": label,
            "pivot": round(c["pivot"], 4),
            "invalidation": round(c["invalidation"], 4),
@@ -101,6 +107,8 @@ def evaluate_chart_patterns(df, trend_ok, timeframe="daily"):
     (invalidated only if nothing else). no_setup vs insufficient distinct."""
     df = _df(df)
     base = {"status": "no_setup", "primary": None, "secondary": [],
+            "suppressed": [],
+            "counting": counting_spec(visibility="shadow"),
             "version": CHART_PATTERN_VERSION}
     min_bars = {"daily": MIN_BARS_PATTERN, "weekly": 40,
                 "monthly": 20}.get(timeframe, MIN_BARS_PATTERN)
@@ -152,8 +160,10 @@ def evaluate_chart_patterns(df, trend_ok, timeframe="daily"):
     if "INVERSE_HEAD_SHOULDERS" in names0:
         found = [x for x in found
                  if x["pattern"] != "COMPLEX_INVERSE_HEAD_SHOULDERS"]
-    # Top/bottom family suppression: multiple > triple > double, same side.
-    found = suppress_top_bottom(found)
+    # Top/bottom family suppression: multiple > triple > double, same
+    # side. Lineage is kept so count changes vs the v2 chartPat
+    # payload are attributable per stock (counting contract).
+    found, suppressed = suppress_top_bottom_with_lineage(found)
     # dedupe same pattern keep first
     seen, uniq = set(), []
     for x in found:
@@ -170,6 +180,7 @@ def evaluate_chart_patterns(df, trend_ok, timeframe="daily"):
             x["label"] = "結構相似，未處上升趨勢"
         x.pop("confirm_idx", None)
     if not uniq:
+        base["suppressed"] = suppressed
         return base
     rank = {"confirmed": 0, "candidate": 1, "similar_not_uptrend": 2,
             "invalidated": 3, "expired": 4}
@@ -182,5 +193,7 @@ def evaluate_chart_patterns(df, trend_ok, timeframe="daily"):
     uniq.sort(key=lambda x: (x.pop("_rank"),
                              abs(x["dist_pct"]) if x["dist_pct"] is not None else 999))
     return {"status": uniq[0]["status"], "primary": uniq[0],
-            "secondary": uniq[1:], "version": CHART_PATTERN_VERSION,
+            "secondary": uniq[1:], "suppressed": suppressed,
+            "counting": counting_spec(visibility="shadow"),
+            "version": CHART_PATTERN_VERSION,
             "timeframe": timeframe}

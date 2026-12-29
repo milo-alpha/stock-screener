@@ -17,6 +17,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ApiResponse } from "./api";
 import { Modal, useDialog } from "./dialog";
 import type { api } from "./api";
+// Canonical pattern statuses + the one signal list live in
+// pattern-projection.ts; this module never aliases a pattern status
+// or counts pattern signals itself.
+import {
+  CHART_STATUS_OPTIONS, PAT_ACTIVE_STATES, PAT_STATE_OPTIONS,
+  PS_STATUS_OPTIONS, PS_STATUS_ZH, PS_TIMEFRAME_ZH,
+  canonicalChartStatus, canonicalPatState, patStateZh,
+  projectPatternSignals,
+} from "./pattern-projection";
+export { PS_STATUS_ZH, PS_TIMEFRAME_ZH };
 
 export type Stock = ApiResponse<typeof api, "getScan">["results"][number];
 
@@ -212,13 +222,7 @@ const PS_TYPES: [string, string][] = [
   ["COMPLEX_HEAD_SHOULDERS", "複雜頭肩頂"],
   ["COMPLEX_INVERSE_HEAD_SHOULDERS", "複雜頭肩底"],
 ];
-export const PS_STATUS_ZH: Record<string, string> = {
-  forming: "形成中", just_breakout: "剛突破", confirmed: "已確認",
-  extended: "已延伸", expired: "已過期／失效",
-};
-export const PS_TIMEFRAME_ZH: Record<string, string> = {
-  daily: "日線", weekly: "週線", monthly: "月線",
-};
+// PS_STATUS_ZH / PS_TIMEFRAME_ZH: canonical, from pattern-projection.
 const psNameZh = (pattern: string) =>
   PS_TYPES.find(([k]) => k === pattern)?.[1] ?? pattern;
 const psEntries = (s: Stock) => s.patternScan.entries ?? [];
@@ -368,11 +372,10 @@ export const COND_DEFS: CondDef[] = [
     "主／次形態任一命中；21 種逐種可選",
     ["HIGH_TIGHT_FLAG", "ISLAND_REVERSAL_TOP", "ISLAND_REVERSAL_BOTTOM", "CUP_HANDLE_CHART"]),
   multi("chart_status", "圖表形態", "圖表形態狀態",
-    [["candidate", "候選"], ["confirmed", "已確認（未延伸）"], ["extended", "已延伸（確認後 >5%）"],
-     ["invalidated", "已失效"], ["similar_not_uptrend", "結構相似・未處上升趨勢"]],
+    CHART_STATUS_OPTIONS,
     ["candidate"],
     (s, v) => chartPats(s).some((p) =>
-      inMulti(v, p.extended && p.status === "confirmed" ? "extended" : p.status))),
+      inMulti(v, canonicalChartStatus(p.status, p.extended)))),
   multi("chart_dir", "圖表形態", "圖表形態方向",
     [["bullish", "看漲"], ["bearish", "看跌"], ["neutral", "中性"]], ["bullish"],
     (s, v) => chartPats(s).some((p) => inMulti(v, p.direction))),
@@ -408,9 +411,7 @@ export const COND_DEFS: CondDef[] = [
     ["CUP_HANDLE", "ISLAND_REVERSAL_TOP", "ISLAND_REVERSAL_BOTTOM",
      "COMPLEX_HEAD_SHOULDERS", "COMPLEX_INVERSE_HEAD_SHOULDERS"]),
   multi("ps_status", "統一形態", "統一形態狀態",
-    [["forming", "形成中"], ["just_breakout", "剛突破"],
-     ["confirmed", "已確認"], ["extended", "已延伸"],
-     ["expired", "已過期／失效"]],
+    PS_STATUS_OPTIONS,
     ["forming", "just_breakout", "confirmed"],
     (s, v) => psEntries(s).some((e) => inMulti(v, e.status5))),
   multi("ps_direction", "統一形態", "統一形態方向",
@@ -454,13 +455,9 @@ export const COND_DEFS: CondDef[] = [
       return (inMulti(v, "VCP") && p === "VCP") || (inMulti(v, "CUP") && p.includes("CUP"));
     }, "杯柄本次快照可以係 0 檔，照實顯示 0，唔會靜默取消條件"),
   multi("pat_state", "VCP・杯柄", "VCP／杯柄狀態",
-    [["candidate", "候選"], ["weak_breakout", "弱量突破"], ["confirmed_breakout", "確認突破"],
-     ["extended", "已延伸"], ["similar_not_uptrend", "結構相似・未處上升趨勢"],
-     ["invalidated", "已失效"], ["expired", "已過期"], ["no_setup", "無形態"],
-     ["insufficient_data", "數據不足"]],
+    PAT_STATE_OPTIONS,
     ["candidate"],
-    (s, v) => inMulti(v, s.pat.state === "weak" ? "weak_breakout"
-      : s.pat.state === "confirmed" ? "confirmed_breakout" : s.pat.state)),
+    (s, v) => inMulti(v, canonicalPatState(s.pat.state))),
   num("pat_dist", "VCP・杯柄", "距形態樞紐", "range", -20, 10, 1, "%", [-3, 0],
     (s) => s.pat.distPct),
   num("vcp_count", "VCP・杯柄", "VCP 收縮次數", "stepper", 0, 5, 1, "次", 2,
@@ -617,22 +614,21 @@ function roundToStep(n: number, step: number): number {
 export type AbsentMap = Record<string, string[]>;
 
 export function runtimeAbsentOptions(rows: Stock[]): AbsentMap {
-  const present = (pick: (s: Stock) => string[]) => {
-    const set = new Set<string>();
-    for (const s of rows) for (const k of pick(s)) set.add(k);
-    return set;
-  };
+  const signals = projectPatternSignals(rows);
+  const present = (source: string) =>
+    new Set(
+      signals
+        .filter((x) => x.source === source && x.pattern !== null)
+        .map((x) => x.pattern as string),
+    );
   const absentFor = (id: string, seen: Set<string>) =>
     (COND_BY_ID.get(id)?.options ?? [])
       .map(([k]) => k)
       .filter((k) => !seen.has(k));
   return {
-    chart_type: absentFor("chart_type",
-      present((s) => chartPats(s).map((x) => x.pattern))),
-    candle_type: absentFor("candle_type",
-      present((s) => s.candle.signals.map((g) => g.key))),
-    ps_type: absentFor("ps_type",
-      present((s) => psEntries(s).map((e) => e.pattern))),
+    chart_type: absentFor("chart_type", present("chart")),
+    candle_type: absentFor("candle_type", present("candle")),
+    ps_type: absentFor("ps_type", present("pattern_scan_v4")),
   };
 }
 export const effectiveAbsent = (
@@ -650,8 +646,14 @@ export function normalizeValue(
     const dropped: string[] = [];
     for (const rawX of raw) {
       // Engine key for 烏雲蓋頂 is dark_cloud; earlier saved strategies may
-      // carry the dark_cloud_cover alias.
-      const x = rawX === "dark_cloud_cover" ? "dark_cloud" : rawX;
+      // carry the dark_cloud_cover alias. Likewise pat_state values in
+      // legacy panel spelling ("confirmed_breakout"/"weak") canonicalize
+      // to the engine vocabulary here, at the single ingestion boundary
+      // (see pattern-projection / counting contract).
+      const x = rawX === "dark_cloud_cover" ? "dark_cloud"
+        : def.id === "pat_state" && typeof rawX === "string"
+          ? canonicalPatState(rawX)
+          : rawX;
       if (typeof x !== "string" || !options.some(([k]) => k === x)) {
         dropped.push(String(x));
       } else if (effectiveAbsent(def, absent)?.includes(x)) {
@@ -850,7 +852,7 @@ function observedOf(def: CondDef, s: Stock): string | null {
       if (pats.length === 0) return null;
       return pats.map((p) => id === "chart_type" ? p.nameZh
         : id === "chart_status"
-          ? (p.extended && p.status === "confirmed" ? "已延伸" : optZh(def, p.status))
+          ? optZh(def, canonicalChartStatus(p.status, p.extended))
           : optZh(def, p.direction)).join("、");
     }
     case "multiple_pattern": {
@@ -898,9 +900,7 @@ function observedOf(def: CondDef, s: Stock): string | null {
       return es.map((e) => `${psNameZh(e.pattern)} ${e.distPct}%`).join("、");
     }
     case "pat_type": return s.pat.pattern ?? "無形態";
-    case "pat_state": return optZh(def,
-      s.pat.state === "weak" ? "weak_breakout"
-        : s.pat.state === "confirmed" ? "confirmed_breakout" : s.pat.state);
+    case "pat_state": return optZh(def, canonicalPatState(s.pat.state));
     case "pat_trend_ok":
       return s.pat.trendOk === null ? null : s.pat.trendOk ? "處上升趨勢" : "未處上升趨勢";
     case "s_mode":
@@ -1060,13 +1060,12 @@ export const COND_GROUPS: CondGroup[] = [
     emptyState: () => "na",
     emptyObserved: "不適用（無圖表形態）",
     instances: (s) => chartPats(s).map((pat) => ({
-      label: `${pat.nameZh}（${pat.extended && pat.status === "confirmed" ? "已延伸" : pat.statusLabel}・${dirZh(pat.direction)}）`,
+      label: `${pat.nameZh}（${canonicalChartStatus(pat.status, pat.extended) === "extended" ? "已延伸" : pat.statusLabel}・${dirZh(pat.direction)}）`,
       test: (id, v) => {
         switch (id) {
           case "chart_type": return inMulti(v, pat.pattern);
           case "chart_status":
-            return inMulti(v,
-              pat.extended && pat.status === "confirmed" ? "extended" : pat.status);
+            return inMulti(v, canonicalChartStatus(pat.status, pat.extended));
           case "chart_dir": return inMulti(v, pat.direction);
           case "chart_dist": return inRange(v, pat.distPct);
           case "chart_target_dist":
@@ -1115,7 +1114,7 @@ export const COND_GROUPS: CondGroup[] = [
     emptyState: () => "na",
     emptyObserved: "不適用（無形態）",
     instances: (s) => [{
-      label: `${s.pat.pattern ?? "無形態"}（${s.pat.state}）`,
+      label: `${s.pat.pattern ?? "無形態"}（${patStateZh(s.pat.state)}）`,
       test: (id, v) => {
         const pat = s.pat;
         switch (id) {
@@ -1125,8 +1124,7 @@ export const COND_GROUPS: CondGroup[] = [
               (inMulti(v, "CUP") && name.includes("CUP"));
           }
           case "pat_state":
-            return inMulti(v, pat.state === "weak" ? "weak_breakout"
-              : pat.state === "confirmed" ? "confirmed_breakout" : pat.state);
+            return inMulti(v, canonicalPatState(pat.state));
           case "pat_dist": return inRange(v, pat.distPct);
           case "vcp_count":
             return pat.pattern !== "VCP" ? "na"
@@ -1356,7 +1354,7 @@ export const OVERVIEW_SHORTCUTS: Record<
     name: "總覽捷徑：波動收縮 VCP",
     conds: {
       pat_type: ["VCP"],
-      pat_state: ["candidate", "weak_breakout", "confirmed_breakout"],
+      pat_state: [...PAT_ACTIVE_STATES],
     },
   },
   cup: {
@@ -1373,7 +1371,7 @@ export const OVERVIEW_SHORTCUTS: Record<
   },
   patternActive: {
     name: "總覽捷徑：形態候選／突破",
-    conds: { pat_state: ["candidate", "weak_breakout", "confirmed_breakout"] },
+    conds: { pat_state: [...PAT_ACTIVE_STATES] },
   },
 };
 /** Tile count = exactly what tapping the tile injects (standalone,

@@ -72,6 +72,17 @@ REGISTRY = {
 
 
 def catalog():
+    # legacyChartPatV2: how this canonical type relates to the v2
+    # chartPat payload still embedded in the panel snapshot (see
+    # counting.LEGACY_TO_CANONICAL / docs/pattern-counting-contract.md).
+    # None = no v2 counterpart (new in v3/v4). Imported lazily to
+    # avoid a registry<->counting import cycle.
+    from .counting import LEGACY_TO_CANONICAL
+    legacy = {}
+    for old, (canon, relation) in LEGACY_TO_CANONICAL.items():
+        for c in canon:
+            legacy[c] = {"legacyType": old, "relation": relation}
     return [{"pattern": k, "nameZh": _CHART_ZH.get(k, k),
-             "direction": d, "family": f}
+             "direction": d, "family": f,
+             "legacyChartPatV2": legacy.get(k)}
             for k, (f, d) in REGISTRY.items()]

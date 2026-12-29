@@ -2,6 +2,14 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { InfoButton } from "./dialog";
+// Counts come from the single pattern projection (pattern-projection.ts):
+// the server query supplies the 65-detector catalog identity and the
+// drilldown level detail (entry/stop/target), never the counts.
+import {
+  PATTERN_SCAN_V4, PS_STATUS_ZH, PS_TIMEFRAME_ZH, formatCount,
+  projectPatternGrid, summarizePatterns,
+  type ProjectedSignal, type PsStatus,
+} from "./pattern-projection";
 
 // Pattern Scan grid + per-stock RR (2026-12-28). Layout borrows the
 // reference image's tile grid / timeframe / status / similarity
@@ -13,20 +21,10 @@ type Scan = ApiResponse<typeof api, "getScan">;
 type Stock = Scan["results"][number];
 type PatternEntry = NonNullable<Stock["patternScan"]["bestActive"]>;
 
-export const TF_ZH: Record<string, string> = {
-  daily: "日線",
-  weekly: "週線",
-  monthly: "月線",
-  "1H": "1H",
-  "4H": "4H",
-};
+export const TF_ZH: Record<string, string> = PS_TIMEFRAME_ZH;
 export const STATUS5_ZH: Record<string, string> = {
   all: "全部",
-  forming: "形成中",
-  just_breakout: "剛突破",
-  confirmed: "已確認",
-  extended: "已延伸",
-  expired: "已失效／過期",
+  ...PS_STATUS_ZH,
 };
 export const RR_REASON_ZH: Record<string, string> = {
   missing_target: "無量度目標",
@@ -149,7 +147,7 @@ function Glyph({ pattern, direction }: { pattern: string; direction: string }) {
 }
 
 type Tf = "daily" | "weekly" | "monthly" | "1H" | "4H";
-type Status = "all" | "forming" | "just_breakout" | "confirmed" | "extended" | "expired";
+type Status = "all" | PsStatus;
 
 function PillRow<T extends string>({
   label,
@@ -187,9 +185,12 @@ function PillRow<T extends string>({
 
 export function PatternScanCard({
   rows,
+  signals,
   onSelect,
 }: {
   rows: Stock[];
+  /** The one projected signal list (App computes it once). */
+  signals: ProjectedSignal[];
   onSelect: (s: Stock) => void;
 }) {
   const [tf, setTf] = useState<Tf>("daily");
@@ -203,7 +204,19 @@ export function PatternScanCard({
   });
   const bySymbol = useMemo(() => new Map(rows.map((r) => [r.symbol, r])), [rows]);
   const d = q.data;
-  const selected = d?.counts.find((c) => c.pattern === pattern);
+  // Grid/tile/drilldown counts from the projection; d.counts is only
+  // the catalog (pattern/nameZh/direction, incl. zero-hit tiles).
+  const grid = useMemo(
+    () =>
+      d
+        ? projectPatternGrid(signals, d.counts, {
+            timeframe: tf, status, minQuality, pattern,
+          })
+        : null,
+    [d, signals, tf, status, minQuality, pattern],
+  );
+  const summary = useMemo(() => summarizePatterns(signals), [signals]);
+  const selected = grid?.tiles.find((c) => c.pattern === pattern);
   return (
     <section
       id="pattern-scan"
@@ -213,7 +226,7 @@ export function PatternScanCard({
       <h2 className="flex flex-wrap items-center gap-2 font-bold">
         形態掃描
         <span className="rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
-          未驗證 · 非買入建議
+          {PATTERN_SCAN_V4.shadowLabel}
         </span>
         <span className="ml-auto text-[12px] font-semibold tabular-nums text-[var(--dim)]">
           掃描 {d?.universeCount ?? 518} 檔 · {TF_ZH[tf]} · asOf {d?.asOf ?? "2026-12-21"}
@@ -229,8 +242,12 @@ export function PatternScanCard({
           </p>
           <p>
             RR = 描述性水平運算：形成中入場 = 觸發價，剛突破／已確認入場 = 最後收市；止蝕 = 失效價，目標 = 量度投射。
-            對稱形態形成中 RR = 1.00 係幾何構造，唔係訊號。計唔到就顯示未知同原因。偵測器重疊，計數係訊號數，唔係互斥分類；
-            杯柄／島形反轉本快照 0 訊號，照列出嚟唔隱藏。參數未經前向驗證，非買入建議。
+            對稱形態形成中 RR = 1.00 係幾何構造，唔係訊號。計唔到就顯示未知同原因。偵測器重疊，磚面計數係訊號數（個訊號），
+            唔係互斥分類，亦唔係檔數；杯柄／島形反轉本快照 0 訊號，照列出嚟唔隱藏。
+          </p>
+          <p>
+            {PATTERN_SCAN_V4.shadowNote}
+            {PATTERN_SCAN_V4.quarantineNote}
           </p>
         </InfoButton>
       </h2>
@@ -300,25 +317,34 @@ export function PatternScanCard({
             </p>
           )}
           <p className="mt-3 text-[12.5px] tabular-nums text-[var(--dim)]">
-            {TF_ZH[tf]} · {STATUS5_ZH[status]} · 相似度 ≥ {minQuality}：共 {d.totalSignals} 個訊號
-            （{d.stocksWithBestActive}/{d.universeCount} 檔有 best active 形態帶已知 RR）
+            {PATTERN_SCAN_V4.version} shadow · {TF_ZH[tf]} · {STATUS5_ZH[status]} ·
+            相似度 ≥ {minQuality}（顯示門檻；合約計數為 ≥0）：共{" "}
+            {grid ? formatCount(grid.totalSignals) : "—"}（
+            {grid ? formatCount(grid.totalStocks) : "—"}／掃描 {rows.length} 檔；全池{" "}
+            {summary.v4StocksWithBestActive.count}/{rows.length}{" "}
+            檔有 best active 形態帶已知 RR
+            {grid && grid.quarantined.count > 0
+              ? `；${formatCount(grid.quarantined)} quarantine 已失效／隔離，唔計入活躍`
+              : ""}
+            ）
           </p>
           <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
-            {d.counts.map((c) => (
+            {(grid?.tiles ?? []).map((c) => (
               <button
                 key={c.pattern}
                 type="button"
-                aria-label={`${c.nameZh} ${c.count} 個訊號，撳睇股票清單`}
+                aria-label={`${c.nameZh} ${formatCount(c.signals)}（${formatCount(c.stocks)}），撳睇股票清單`}
                 aria-pressed={pattern === c.pattern}
                 onClick={() => setPattern(pattern === c.pattern ? null : c.pattern)}
                 className={`relative flex min-h-[104px] flex-col items-center justify-center gap-1 rounded-2xl border px-2 py-2.5 ${
                   pattern === c.pattern
                     ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                     : "border-[var(--border)] bg-[var(--surface-low)]"
-                } ${c.count === 0 ? "opacity-55" : ""}`}
+                } ${c.signals.count === 0 ? "opacity-55" : ""}`}
               >
                 <span className="absolute right-2.5 top-2 text-[13px] font-extrabold tabular-nums text-[var(--accent)]">
-                  {c.count}
+                  {c.signals.count}
+                  <span className="ml-0.5 text-[10px] font-bold">訊號</span>
                 </span>
                 <Glyph pattern={c.pattern} direction={c.direction} />
                 <span className="text-center text-[13px] font-bold leading-tight">{c.nameZh}</span>
@@ -330,7 +356,11 @@ export function PatternScanCard({
             <div className="mt-3 rounded-2xl border border-[var(--border)] bg-[var(--surface-low)] p-3">
               <h3 className="flex flex-wrap items-center gap-2 text-[14px] font-extrabold">
                 {selected.nameZh} · {TF_ZH[tf]} · {STATUS5_ZH[status]} · 相似度 ≥ {minQuality}
-                <span className="tabular-nums text-[var(--dim)]">{d.stocks.length} 檔</span>
+                <span className="tabular-nums text-[var(--dim)]">
+                  {grid?.drilldown
+                    ? `${formatCount(grid.drilldown.signals)} · ${formatCount(grid.drilldown.stocks)}`
+                    : ""}
+                </span>
                 <button
                   type="button"
                   aria-label="清除形態篩選"
@@ -361,6 +391,9 @@ export function PatternScanCard({
                           <span className="max-w-[130px] truncate text-[var(--dim)]">{stock?.name ?? ""}</span>
                           <span className="rounded-full bg-white px-1.5 py-0.5 text-[11px] font-bold text-[var(--dim)]">
                             {STATUS5_ZH[p.status5] ?? p.status5}
+                            {p.status5 === "expired"
+                              ? ` · ${PATTERN_SCAN_V4.quarantineLabel}`
+                              : ""}
                           </span>
                           <span className="text-[var(--dim)]">相似度 {p.quality}</span>
                           <span className="font-extrabold text-[var(--accent)]">RR {fmtRR(p.rr)}</span>
@@ -378,7 +411,9 @@ export function PatternScanCard({
               )}
               {d.stocks.length > 50 && (
                 <p className="mt-1.5 text-[12px] text-[var(--faint)]">
-                  顯示相似度最高首 50 檔（共 {d.stocks.length} 檔），收窄狀態／相似度睇其餘。
+                  顯示相似度最高首 50 個訊號（共{" "}
+                  {grid?.drilldown ? formatCount(grid.drilldown.signals) : ""}），
+                  收窄狀態／相似度睇其餘。
                 </p>
               )}
             </div>
@@ -412,6 +447,7 @@ function PatternRow({ p, badge }: { p: PatternEntry; badge?: string }) {
         </span>
         <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
           {STATUS5_ZH[p.status5] ?? p.status5}
+          {p.status5 === "expired" ? ` · ${PATTERN_SCAN_V4.quarantineLabel}` : ""}
         </span>
         <span className="tabular-nums text-[var(--dim)]">相似度 {p.quality}</span>
         <span className="ml-auto text-[15px] font-extrabold tabular-nums text-[var(--accent)]">
@@ -454,7 +490,7 @@ export function PatternRrSection({ stock: s }: { stock: Stock }) {
       <h3 className="flex flex-wrap items-center gap-2 font-extrabold">
         形態掃描 · RR
         <span className="rounded-full bg-[var(--grey-bg)] px-2 py-0.5 text-[11px] font-bold text-[var(--dim)]">
-          描述性 · 非買入建議
+          {PATTERN_SCAN_V4.shadowLabel}
         </span>
         <InfoButton title="RR 說明">
           <p>

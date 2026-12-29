@@ -16,6 +16,15 @@ type CondState4, type OverviewShortcut,
 import { InfoButton, Modal } from "./dialog";
 import { csvRow } from "./csv";
 import { PatternScanCard, PatternRrSection, rrSummaryText } from "./pattern-scan";
+// All pattern counts (overview tiles, 形態偵測 summary, v4 grid,
+// changes current side) derive from the one projected signal list;
+// canonical pattern statuses live only in pattern-projection.ts.
+import {
+  canonicalChartStatus, canonicalPatState, countByCanonicalPatState,
+  formatCount, isActivePatState, patFamily, patStateZh,
+  projectChanges, projectPatternSignals, summarizePatterns,
+  type ProjectedSignal,
+} from "./pattern-projection";
 
 type Scan = ApiResponse<typeof api, "getScan">;
 type Stock = Scan["results"][number];
@@ -223,29 +232,23 @@ function change20(s: Stock): number | null {
   const b = s.spark20[s.spark20.length - 1];
   return a && b && a > 0 ? b / a - 1 : null;
 }
-const PATTERN_ACTIVE = ["candidate", "weak_breakout", "weak", "confirmed_breakout", "confirmed"];
 function isPatternActive(s: Stock): boolean {
-  return PATTERN_ACTIVE.includes(s.pat.state);
-}
-function isPatternCandidate(s: Stock): boolean {
-  return isPatternActive(s) || s.chartPat.primary?.status === "candidate";
+  return isActivePatState(s.pat.state);
 }
 function patternName(s: Stock): string {
-  const p = s.pat.pattern ?? "";
-  if (p === "VCP") return "VCP";
-  if (p.includes("CUP")) return "杯柄";
-  return p;
+  const fam = patFamily(s.pat.pattern);
+  if (fam === "VCP") return "VCP";
+  if (fam === "CUP") return "杯柄";
+  return s.pat.pattern ?? "";
 }
 function patternBadge(s: Stock): { label: string; cls: string } | null {
   const name = patternName(s);
-  switch (s.pat.state) {
+  switch (canonicalPatState(s.pat.state)) {
     case "candidate":
       return { label: `${name} 候選`, cls: "bg-[var(--accent)] text-white" };
-    case "confirmed_breakout":
     case "confirmed":
       return { label: `${name} 確認突破`, cls: "bg-[var(--green)] text-white" };
     case "weak_breakout":
-    case "weak":
       return { label: `${name} 弱量突破`, cls: "bg-[#b7791f] text-white" };
     case "extended":
       return { label: `${name} 已延伸`, cls: "bg-[var(--grey-bg)] text-[var(--dim)]" };
@@ -262,7 +265,8 @@ function patternBadge(s: Stock): { label: string; cls: string } | null {
 function patternStateZh(s: Stock): string {
   const b = patternBadge(s);
   if (b) return b.label;
-  if (s.pat.state === "insufficient_data") return "資料不足，未判定形態";
+  if (canonicalPatState(s.pat.state) === "insufficient_data")
+    return "資料不足，未判定形態";
   return "無形態（no_setup）";
 }
 type CandleSignal = Stock["candle"]["signals"][number];
@@ -303,12 +307,14 @@ function candleBadge(s: Stock): { label: string; cls: string } | null {
 }
 function chartBadge(s: Stock): { label: string; cls: string } | null {
   const p = s.chartPat.primary;
-  if (!p || (p.status !== "candidate" && p.status !== "confirmed")) return null;
-  // 已延伸 (confirmed but >5% past trigger) is greyed out like the VCP
-  // extended badge, so a fresh confirmation stands out from a stale one.
-  const cls = p.extended
+  const status = p ? canonicalChartStatus(p.status, p.extended) : null;
+  if (!p || (status !== "candidate" && status !== "confirmed" && status !== "extended"))
+    return null;
+  // 已延伸 (canonical "extended") is greyed out like the VCP extended
+  // badge, so a fresh confirmation stands out from a stale one.
+  const cls = status === "extended"
     ? "bg-[var(--grey-bg)] text-[var(--dim)]"
-    : p.status === "confirmed"
+    : status === "confirmed"
       ? p.direction === "bullish"
         ? "bg-[var(--green)] text-white"
         : p.direction === "bearish"
@@ -820,42 +826,52 @@ export function App() {
     for (const r of rows) counts.set(r.sector, (counts.get(r.sector) ?? 0) + 1);
     return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   }, [rows]);
+  // The one projected signal list: overview pattern tiles, the
+  // 形態偵測 summary, the v4 grid and the changes current side all
+  // derive from it (pattern-projection.ts, parity-tested against the
+  // conditions the tiles inject).
+  const patternSignals = useMemo(
+    () => projectPatternSignals(rows),
+    [rows],
+  );
+  const patternSummary = useMemo(
+    () => summarizePatterns(patternSignals),
+    [patternSignals],
+  );
   const stats = useMemo(
     () => ({
       total: rows.length,
-      // Overview tile counts: same condition table the tiles inject
-      // (OVERVIEW_SHORTCUTS), evaluated standalone — parity by
-      // construction, incl. VCP weak / pivot exactly 0 / CUP 0-hit.
+      // Non-pattern overview tiles: same condition table the tiles
+      // inject (OVERVIEW_SHORTCUTS), evaluated standalone.
       minervini: overviewShortcutCount(rows, "minervini"),
       canSlim: overviewShortcutCount(rows, "canSlim"),
       near: overviewShortcutCount(rows, "nearPivot"),
       cross: overviewShortcutCount(rows, "cross"),
-      vcpCand: rows.filter((r) => r.pat.state === "candidate" && r.pat.pattern === "VCP").length,
-      vcpActive: overviewShortcutCount(rows, "vcp"),
-      vcpCandidateSymbols: rows
-        .filter((r) => r.pat.state === "candidate" && r.pat.pattern === "VCP")
-        .sort((a, b) => (b.rs?.rating ?? -1) - (a.rs?.rating ?? -1))
-        .map((r) => r.symbol),
-      cupCand: overviewShortcutCount(rows, "cup"),
-      confirmed: rows.filter((r) => ["confirmed_breakout", "confirmed"].includes(r.pat.state)).length,
-      weak: rows.filter((r) => ["weak_breakout", "weak"].includes(r.pat.state)).length,
-      similar: rows.filter((r) => r.pat.state === "similar_not_uptrend").length,
-      patternActive: overviewShortcutCount(rows, "patternActive"),
-      noSetup: rows.filter((r) => r.pat.state === "no_setup").length,
-      patInsufficient: rows.filter((r) => r.pat.state === "insufficient_data").length,
-      candleNames: rows.filter((r) => r.candle.signals.length > 0).length,
-      patternCandidate: rows.filter(isPatternCandidate).length,
-      bullCandle: rows.filter((r) => r.candle.signals.some((g) => g.bias === "bullish")).length,
-      bearCandle: rows.filter((r) => r.candle.signals.some((g) => g.bias === "bearish")).length,
-      chartCandidate: rows.filter((r) => r.chartPat.primary?.status === "candidate").length,
-      chartConfirmed: rows.filter((r) => r.chartPat.primary?.status === "confirmed").length,
+      // Pattern tiles/summary: projection counts （檔）, ids included.
+      vcpCand: patternSummary.vcpCandidate.count,
+      vcpActive: patternSummary.vcpActive.count,
+      vcpCandidateSymbols: patternSummary.vcpCandidateSymbols,
+      cupCand: patternSummary.cupCandidate.count,
+      confirmed: patternSummary.confirmed.count,
+      weak: patternSummary.weak.count,
+      similar: patternSummary.similar.count,
+      patternActive: patternSummary.patternActive.count,
+      noSetup: patternSummary.noSetup.count,
+      patInsufficient: patternSummary.patInsufficient.count,
+      candleNames: patternSummary.candleStocks.count,
+      candleSignals: patternSummary.candleSignals.count,
+      patternCandidate: patternSummary.patternCandidateStocks.count,
+      bullCandle: patternSummary.bullCandleStocks.count,
+      bearCandle: patternSummary.bearCandleStocks.count,
+      chartCandidate: patternSummary.chartCandidate.count,
+      chartConfirmed: patternSummary.chartConfirmedInclExtended.count,
       indexCounts: {
         SPX: rows.filter((r) => r.indices.includes("SPX")).length,
         NDX: rows.filter((r) => r.indices.includes("NDX")).length,
         DJI: rows.filter((r) => r.indices.includes("DJI")).length,
       } as Record<string, number>,
     }),
-    [rows],
+    [rows, patternSummary],
   );
 
   // Overview shortcuts UNION-inject like presets: existing/manual
@@ -1483,7 +1499,7 @@ export function App() {
               onShortcut={applyShortcut}
               onWatch={() => setTab("watch")}
             />
-            <ChangesCard meta={meta} rows={rows} onSelect={setSelected}
+            <ChangesCard meta={meta} rows={rows} signals={patternSignals} onSelect={setSelected}
               watchEntries={watch.data?.entries ?? []} />
             <MoversTop3 meta={meta} rows={rows} live={live} onSelect={setSelected} onAll={goMovers} />
             <RsTop3 meta={meta} rows={rows} onSelect={setSelected} onSector={applySector} onAll={goMovers} />
@@ -1495,20 +1511,20 @@ export function App() {
                 <InfoButton title="形態偵測說明">
                   <p>VCP／杯柄（muse.patterns.v1）：VCP 條件為首次收縮 ≥ 3%、末次 ≤ 10%、末低點距今 ≤ 25 交易日、高點落差 ≤ 15%（暫定，待前向驗證）。參數未經回測驗證，候選僅為結構篩選結果，非買入建議；突破須待收市確認及量能配合。</p>
                   <p>蠟燭形態（muse.candle.v2，近 3 日：bias＋短線／宏觀趨勢標籤＋待確認標記，新增大陽／大陰燭、倒錘頭／吊人、三白兵／三黑鴉）與圖表主形態（muse.chart_patterns.v2：雙底／雙頂、頭肩、三角形、旗形含高而緊旗形、楔形、擴散、管狀、島形反轉、通道、矩形；頸線／失效價／量度目標見詳情）為描述性偵測，未經回測驗證；屬結構描述，非交易訊號。各標籤並列，唔合成單一分數。</p>
-                  <p>K 線圖全池已備 {meta?.chartCoverage ?? 518} 檔，詳情逐檔懶載入。形態前向記錄 {meta?.patternEvents.totalEvents ?? 0} 個唯一 VCP setup（候選 {meta?.patternEvents.byState["candidate"] ?? 0}、弱量突破 {meta?.patternEvents.byState["weak_breakout"] ?? 0}、已確認 {meta?.patternEvents.byState["confirmed"] ?? 0}；舊 event key 含掃描日期造成嘅 {meta?.patternEvents.duplicatesMerged ?? 0} 條重複已合併，firstSeen 保留最早 {meta?.patternEvents.firstSeenEarliest ?? "—"}），前向紙上追蹤滿 20 日已成熟 {meta?.patternEvents.paperMatured20d ?? 0} 個。可在篩選工具用預設篩選一撳注入條件，或喺自訂篩選逐項加 Minervini／CAN SLIM／圖表形態／燭台等條件。</p>
+                  <p>K 線圖全池已備 {meta?.chartCoverage ?? 518} 檔，詳情逐檔懶載入。形態前向記錄 {meta?.patternEvents.totalEvents ?? 0} 個唯一 VCP setup（候選 {countByCanonicalPatState(meta?.patternEvents.byState, "candidate")} 檔、弱量突破 {countByCanonicalPatState(meta?.patternEvents.byState, "weak_breakout")} 檔、確認突破 {countByCanonicalPatState(meta?.patternEvents.byState, "confirmed")} 檔；舊 event key 含掃描日期造成嘅 {meta?.patternEvents.duplicatesMerged ?? 0} 條重複已合併，firstSeen 保留最早 {meta?.patternEvents.firstSeenEarliest ?? "—"}），前向紙上追蹤滿 20 日已成熟 {meta?.patternEvents.paperMatured20d ?? 0} 個。可在篩選工具用預設篩選一撳注入條件，或喺自訂篩選逐項加 Minervini／CAN SLIM／圖表形態／燭台等條件。</p>
                 </InfoButton>
               </h2>
               <dl className="grid grid-cols-3 gap-2 text-center tabular-nums sm:grid-cols-6">
                 {([
-                  [`${stats.vcpCand}`, `VCP 候選${stats.vcpCandidateSymbols.length ? ` ${stats.vcpCandidateSymbols.join("·")}` : ""}`],
-                  [`${stats.cupCand}`, "杯柄候選"],
-                  [`${stats.confirmed}`, "確認突破"],
-                  [`${stats.weak}`, "弱量突破"],
-                  [`${stats.similar}`, "相似・非升勢"],
-                  [`${stats.noSetup}`, "無形態"],
-                  [`${stats.candleNames}`, "蠟燭訊號（近3日）"],
-                  [`${stats.chartCandidate}`, "圖表候選"],
-                  [`${stats.chartConfirmed}`, "圖表確認"],
+                  [formatCount(patternSummary.vcpCandidate), `VCP 候選${stats.vcpCandidateSymbols.length ? ` ${stats.vcpCandidateSymbols.join("·")}` : ""}`],
+                  [formatCount(patternSummary.cupCandidate), "杯柄候選"],
+                  [formatCount(patternSummary.confirmed), "確認突破"],
+                  [formatCount(patternSummary.weak), "弱量突破"],
+                  [formatCount(patternSummary.similar), "相似・非升勢"],
+                  [formatCount(patternSummary.noSetup), "無形態"],
+                  [formatCount(patternSummary.candleStocks), `有蠟燭訊號（近3日 · ${formatCount(patternSummary.candleSignals)}）`],
+                  [formatCount(patternSummary.chartCandidate), "圖表候選（主形態）"],
+                  [formatCount(patternSummary.chartConfirmedInclExtended), "圖表確認（主形態・含已延伸）"],
                 ] as [string, string][]).map(([n, label]) => (
                   <div key={label} className="rounded-xl bg-[var(--bg)] px-2 py-2">
                     <dd className="text-lg font-extrabold">{n}</dd>
@@ -1517,11 +1533,11 @@ export function App() {
                 ))}
               </dl>
               <button type="button" className="preset mt-3" onClick={() => applyShortcut("patternActive")}>
-                只看形態候選／突破（{stats.patternActive}）
+                只看形態候選／突破（{formatCount(patternSummary.patternActive)}）
               </button>
             </section>
 
-            <PatternScanCard rows={rows} onSelect={setSelected} />
+            <PatternScanCard rows={rows} signals={patternSignals} onSelect={setSelected} />
 
             <div>
               <section className="min-w-0 rounded-[var(--radius)] border border-[var(--border)] bg-white p-4" aria-label="行業分佈">
@@ -5065,7 +5081,7 @@ function CapabilityBadges({
     },
     {
       name: "形態前向記錄", mode: "記錄中",
-      detail: `${meta.patternEvents.totalEvents} 個唯一 VCP setup（候選 ${meta.patternEvents.byState["candidate"] ?? 0} · 弱量突破 ${meta.patternEvents.byState["weak_breakout"] ?? 0} · 已確認 ${meta.patternEvents.byState["confirmed"] ?? 0}，重複 ${meta.patternEvents.duplicatesMerged} 條已合併）· firstSeen 最早 ${meta.patternEvents.firstSeenEarliest} 保留 · 滿 20 日成熟 ${meta.patternEvents.paperMatured20d}`,
+      detail: `${meta.patternEvents.totalEvents} 個唯一 VCP setup（候選 ${countByCanonicalPatState(meta.patternEvents.byState, "candidate")} 檔 · 弱量突破 ${countByCanonicalPatState(meta.patternEvents.byState, "weak_breakout")} 檔 · 確認突破 ${countByCanonicalPatState(meta.patternEvents.byState, "confirmed")} 檔，重複 ${meta.patternEvents.duplicatesMerged} 條已合併）· firstSeen 最早 ${meta.patternEvents.firstSeenEarliest} 保留 · 滿 20 日成熟 ${meta.patternEvents.paperMatured20d}`,
       tone: "bg-[var(--green-bg)] text-[var(--green)]",
     },
     {
@@ -5166,14 +5182,18 @@ function WhyMatchedDrawer({
 // Descriptive transitions only; CAN SLIM letters are scan-time
 // embedded values (I unknown in both scans, enforced I not diffed).
 function ChangesCard({
-  meta, watchEntries, onSelect, rows,
+  meta, watchEntries, onSelect, rows, signals,
 }: {
   meta: Meta;
   watchEntries: { symbol: string; addedAt: string }[];
   rows: Stock[];
+  signals: ProjectedSignal[];
   onSelect: (s: Stock) => void;
 }) {
   const c = meta.changes;
+  // Current-side pattern counts from the one signal list; prev side
+  // is the embedded summary (prev rows are not in the payload).
+  const proj = useMemo(() => projectChanges(c, signals), [c, signals]);
   const [open, setOpen] = useState(false);
   const bySymbol = useMemo(
     () => new Map(rows.map((r) => [r.symbol, r])), [rows]);
@@ -5196,12 +5216,10 @@ function ChangesCard({
   const row = (label: string, syms: string[]) =>
     syms.length > 0 ? (
       <p className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
-        <span className="font-bold">{label}（{syms.length}）</span>
+        <span className="font-bold">{label}（{syms.length} 檔）</span>
         {syms.map(symBtn)}
       </p>
     ) : null;
-  const canTotal = Object.values(c.canSlimTransitions)
-    .reduce((a, v) => a + v.length, 0);
   return (
     <section className="rounded-[var(--radius)] border border-[var(--border)] bg-white p-4"
       aria-label="自上次掃描變化">
@@ -5218,10 +5236,10 @@ function ChangesCard({
       </h2>
       <dl className="mt-3 grid grid-cols-2 gap-2 text-center tabular-nums sm:grid-cols-4">
         {([
-          [`${c.summary.minervini8Prev} → ${c.summary.minervini8Curr}`, "Minervini 8/8"],
-          [`${c.summary.patActivePrev} → ${c.summary.patActiveCurr}`, "VCP／杯柄活躍"],
-          [`${c.summary.chartPrimaryCandidatePrev} → ${c.summary.chartPrimaryCandidateCurr}`, "圖表主形態候選"],
-          [`${c.summary.chartPrimaryConfirmedPrev} → ${c.summary.chartPrimaryConfirmedCurr}`, "圖表主形態確認"],
+          [`${c.summary.minervini8Prev} → ${c.summary.minervini8Curr} 檔`, "Minervini 8/8"],
+          [`${proj.patActive.prev} → ${formatCount(proj.patActive.curr)}`, proj.patActive.label],
+          [`${proj.chartCandidate.prev} → ${formatCount(proj.chartCandidate.curr)}`, proj.chartCandidate.label],
+          [`${proj.chartConfirmed.prev} → ${formatCount(proj.chartConfirmed.curr)}`, proj.chartConfirmed.label],
         ] as [string, string][]).map(([n, label]) => (
           <div key={label} className="rounded-xl bg-[var(--bg)] px-2 py-2">
             <dd className="text-[15px] font-extrabold">{n}</dd>
@@ -5240,10 +5258,10 @@ function ChangesCard({
           addedSincePrev.map((e) => e.symbol))}
       </div>
       <button type="button" aria-expanded={open}
-        aria-label={`展開轉換明細：形態 ${c.patTransitions.length}、圖表 ${c.chartTransitions.length}、CAN SLIM ${canTotal}`}
+        aria-label={`展開轉換明細：形態 ${formatCount(proj.patTransitions)}、圖表 ${formatCount(proj.chartTransitions)}、CAN SLIM ${formatCount(proj.canSlimTransitions)}`}
         onClick={() => setOpen(!open)}
         className="mt-3 min-h-9 rounded-full border border-[var(--border)] bg-white px-3.5 text-[12.5px] font-bold text-[var(--accent)]">
-        轉換明細（VCP／杯柄 {c.patTransitions.length} · 圖表主形態 {c.chartTransitions.length} · CAN SLIM 字母 {canTotal}）{open ? " ▴" : " ▾"}
+        轉換明細（VCP／杯柄 {formatCount(proj.patTransitions)} · 圖表主形態 {formatCount(proj.chartTransitions)} · CAN SLIM 字母 {formatCount(proj.canSlimTransitions)}）{open ? " ▴" : " ▾"}
       </button>
       {open && (
         <div className="mt-2.5 space-y-2.5 text-[12.5px] leading-relaxed">
@@ -5262,13 +5280,13 @@ function ChangesCard({
               ).join("；") || "無"}
           </p>
           <p>
-            <b>VCP／杯柄狀態轉換（{c.patTransitions.length}）：</b>
+            <b>VCP／杯柄狀態轉換（{formatCount(proj.patTransitions)}）：</b>
             {c.patTransitions.map((x) =>
-              `${x.symbol} ${x.from[0] ?? "無"}/${x.from[1]}→${x.to[0] ?? "無"}/${x.to[1]}`,
+              `${x.symbol} ${x.from[0] ?? "無"}/${patStateZh(x.from[1])}→${x.to[0] ?? "無"}/${patStateZh(x.to[1])}`,
             ).join("、")}
           </p>
           <p>
-            <b>圖表主形態轉換（{c.chartTransitions.length}）：</b>
+            <b>圖表主形態轉換（{formatCount(proj.chartTransitions)}）：</b>
             {c.chartTransitions.slice(0, 40).map((x) =>
               `${x.symbol} ${x.from ? x.from.join("/") : "無"}→${x.to ? x.to.join("/") : "無"}`,
             ).join("、")}
@@ -5327,7 +5345,7 @@ function QuickScreenerCard({
           className="rounded-xl bg-[var(--accent)] p-3 text-left text-white"
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[26px] font-bold leading-none tabular-nums">{stats.minervini}</span>
+            <span className="font-mono text-[26px] font-bold leading-none tabular-nums">{stats.minervini}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[15px]">↗</span>
           </span>
           <span className="mt-1.5 block text-[12.5px] font-bold opacity-95">趨勢模版</span>
@@ -5339,7 +5357,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[26px] font-bold leading-none tabular-nums">{stats.canSlim}</span>
+            <span className="font-mono text-[26px] font-bold leading-none tabular-nums">{stats.canSlim}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[13px] text-[var(--accent)]">◆</span>
           </span>
           <span className="mt-1.5 block text-[12.5px] font-bold text-[var(--dim)]">
@@ -5355,7 +5373,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.vcpActive}</span>
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.vcpActive}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[12px] text-[var(--accent)]">≋</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">波動收縮</span>
@@ -5367,7 +5385,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.cupCand}</span>
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.cupCand}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[12px] text-[var(--accent)]">∪</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">杯柄型態</span>
@@ -5379,7 +5397,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{watchCount}</span>
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{watchCount}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[12px] text-[var(--accent)]">★</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">自選篩選</span>
@@ -5393,7 +5411,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.near}</span>
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.near}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[12px] text-[var(--accent)]">◎</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">接近樞紐 −3%~0%</span>
@@ -5405,7 +5423,7 @@ function QuickScreenerCard({
           className={tile}
         >
           <span className="flex items-start justify-between">
-            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.cross}</span>
+            <span className="font-mono text-[20px] font-bold leading-none tabular-nums">{stats.cross}</span><span className="ml-1 text-[11px] font-bold opacity-80">檔</span>
             <span aria-hidden className="text-[12px] text-[var(--accent)]">✕</span>
           </span>
           <span className="mt-1.5 block text-[12px] font-bold text-[var(--dim)]">Minervini＋C/A/L 交叉</span>
