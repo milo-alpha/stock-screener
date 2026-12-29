@@ -22,7 +22,7 @@ import { PatternScanCard, PatternRrSection, rrSummaryText } from "./pattern-scan
 import {
   canonicalChartStatus, canonicalPatState, countByCanonicalPatState,
   formatCount, isActivePatState, patFamily, patStateZh,
-  projectChanges, projectPatternSignals, summarizePatterns,
+  projectChanges, projectPatternSignals, reconcileVcp, summarizePatterns,
   type ProjectedSignal,
 } from "./pattern-projection";
 
@@ -1511,16 +1511,19 @@ export function App() {
                 <InfoButton title="形態偵測說明">
                   <p>VCP／杯柄（muse.patterns.v1）：VCP 條件為首次收縮 ≥ 3%、末次 ≤ 10%、末低點距今 ≤ 25 交易日、高點落差 ≤ 15%（暫定，待前向驗證）。參數未經回測驗證，候選僅為結構篩選結果，非買入建議；突破須待收市確認及量能配合。</p>
                   <p>蠟燭形態（muse.candle.v2，近 3 日：bias＋短線／宏觀趨勢標籤＋待確認標記，新增大陽／大陰燭、倒錘頭／吊人、三白兵／三黑鴉）與圖表主形態（muse.chart_patterns.v2：雙底／雙頂、頭肩、三角形、旗形含高而緊旗形、楔形、擴散、管狀、島形反轉、通道、矩形；頸線／失效價／量度目標見詳情）為描述性偵測，未經回測驗證；屬結構描述，非交易訊號。各標籤並列，唔合成單一分數。</p>
-                  <p>K 線圖全池已備 {meta?.chartCoverage ?? 518} 檔，詳情逐檔懶載入。形態前向記錄 {meta?.patternEvents.totalEvents ?? 0} 個唯一 VCP setup（候選 {countByCanonicalPatState(meta?.patternEvents.byState, "candidate")} 檔、弱量突破 {countByCanonicalPatState(meta?.patternEvents.byState, "weak_breakout")} 檔、確認突破 {countByCanonicalPatState(meta?.patternEvents.byState, "confirmed")} 檔；舊 event key 含掃描日期造成嘅 {meta?.patternEvents.duplicatesMerged ?? 0} 條重複已合併，firstSeen 保留最早 {meta?.patternEvents.firstSeenEarliest ?? "—"}），前向紙上追蹤滿 20 日已成熟 {meta?.patternEvents.paperMatured20d ?? 0} 個。可在篩選工具用預設篩選一撳注入條件，或喺自訂篩選逐項加 Minervini／CAN SLIM／圖表形態／燭台等條件。</p>
+                  <p>K 線圖全池已備 {meta?.chartCoverage ?? 518} 檔，詳情逐檔懶載入。形態前向記錄 {meta?.patternEvents.totalEvents ?? 0} 個唯一 VCP setup（累計前向記錄，唔係今次掃描活躍數；候選 {countByCanonicalPatState(meta?.patternEvents.byState, "candidate")} 個 setup、弱量突破 {countByCanonicalPatState(meta?.patternEvents.byState, "weak_breakout")} 個、確認突破 {countByCanonicalPatState(meta?.patternEvents.byState, "confirmed")} 個；舊 event key 含掃描日期造成嘅 {meta?.patternEvents.duplicatesMerged ?? 0} 條重複已合併，firstSeen 保留最早 {meta?.patternEvents.firstSeenEarliest ?? "—"}），前向紙上追蹤滿 20 日已成熟 {meta?.patternEvents.paperMatured20d ?? 0} 個。可在篩選工具用預設篩選一撳注入條件，或喺自訂篩選逐項加 Minervini／CAN SLIM／圖表形態／燭台等條件。</p>
                 </InfoButton>
               </h2>
               <dl className="grid grid-cols-3 gap-2 text-center tabular-nums sm:grid-cols-6">
                 {([
                   [formatCount(patternSummary.vcpCandidate), `VCP 候選${stats.vcpCandidateSymbols.length ? ` ${stats.vcpCandidateSymbols.join("·")}` : ""}`],
                   [formatCount(patternSummary.cupCandidate), "杯柄候選"],
-                  [formatCount(patternSummary.confirmed), "確認突破"],
-                  [formatCount(patternSummary.weak), "弱量突破"],
-                  [formatCount(patternSummary.similar), "相似・非升勢"],
+                  [formatCount(patternSummary.confirmed), "VCP／杯柄確認突破"],
+                  [formatCount(patternSummary.weak), "VCP／杯柄弱量突破"],
+                  [formatCount(patternSummary.similar), "VCP／杯柄相似・非升勢"],
+                  [formatCount(patternSummary.patInvalidated), "VCP／杯柄已失效"],
+                  [formatCount(patternSummary.patExtended), "VCP／杯柄已延伸"],
+                  [formatCount(patternSummary.patInsufficient), "數據不足"],
                   [formatCount(patternSummary.noSetup), "無形態"],
                   [formatCount(patternSummary.candleStocks), `有蠟燭訊號（近3日 · ${formatCount(patternSummary.candleSignals)}）`],
                   [formatCount(patternSummary.chartCandidate), "圖表候選（主形態）"],
@@ -1532,6 +1535,13 @@ export function App() {
                   </div>
                 ))}
               </dl>
+              {(() => { const v = reconcileVcp(patternSignals); return (
+                <p className="mt-2 text-[12px] leading-relaxed tabular-nums text-[var(--dim)]">
+                  VCP 對數（同一投影）：活躍 {formatCount(v.active)} = 候選 {v.candidate.count} + 弱量 {v.weak.count} + 確認 {v.confirmed.count}；
+                  全部 VCP {formatCount(v.allPat)} = 活躍 {v.active.count} + 相似・非升勢 {v.similar.count} + 已失效 {v.invalidated.count}。
+                  下方形態掃描 grid 嘅 VCP 係 v4 shadow 日線訊號：合約（相似度 ≥0）{formatCount(v.gridDailyContract)}，
+                  預設顯示（≥60）{formatCount(v.gridDailyDisplay)}，其中趨勢門檻未過 {formatCount(v.gridTrendGateFail)} 喺 grid 狀態會讀作形成中／剛突破／已延伸——同上方活躍數唔係同一計數，唔好直接對比。
+                </p> ); })()}
               <button type="button" className="preset mt-3" onClick={() => applyShortcut("patternActive")}>
                 只看形態候選／突破（{formatCount(patternSummary.patternActive)}）
               </button>
@@ -5081,7 +5091,7 @@ function CapabilityBadges({
     },
     {
       name: "形態前向記錄", mode: "記錄中",
-      detail: `${meta.patternEvents.totalEvents} 個唯一 VCP setup（候選 ${countByCanonicalPatState(meta.patternEvents.byState, "candidate")} 檔 · 弱量突破 ${countByCanonicalPatState(meta.patternEvents.byState, "weak_breakout")} 檔 · 確認突破 ${countByCanonicalPatState(meta.patternEvents.byState, "confirmed")} 檔，重複 ${meta.patternEvents.duplicatesMerged} 條已合併）· firstSeen 最早 ${meta.patternEvents.firstSeenEarliest} 保留 · 滿 20 日成熟 ${meta.patternEvents.paperMatured20d}`,
+      detail: `${meta.patternEvents.totalEvents} 個唯一 VCP setup（累計，唔係今次活躍數；候選 ${countByCanonicalPatState(meta.patternEvents.byState, "candidate")} 個 · 弱量 ${countByCanonicalPatState(meta.patternEvents.byState, "weak_breakout")} 個 · 確認 ${countByCanonicalPatState(meta.patternEvents.byState, "confirmed")} 個，重複 ${meta.patternEvents.duplicatesMerged} 條已合併）· firstSeen 最早 ${meta.patternEvents.firstSeenEarliest} 保留 · 滿 20 日成熟 ${meta.patternEvents.paperMatured20d}`,
       tone: "bg-[var(--green-bg)] text-[var(--green)]",
     },
     {

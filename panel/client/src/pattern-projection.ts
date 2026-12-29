@@ -259,6 +259,13 @@ export interface ProjectedSignal {
   shadow: boolean;
   /** Quarantined = expired/invalidated: visible, never active-counted. */
   disposition: SignalDisposition;
+  /** VCP/cup trend gate (daily): pass | similar_not_uptrend | null.
+   *  status5 alone drops this — a similar_not_uptrend VCP reads
+   *  forming/just_breakout in v4, which is how the grid appeared to
+   *  contradict the VCP tile. Carried on every v4 VCP/cup signal. */
+  trendGate: string | null;
+  /** Engine pat state behind a v4 VCP/cup entry (legacy_state). */
+  legacyState: string | null;
 }
 
 /** Structural row input: the scan payload rows satisfy this as-is. */
@@ -291,6 +298,8 @@ export interface ProjectionRow {
       quality: number;
       timeframe: string;
       rr: number | null;
+      trendGate?: string | null;
+      legacyState?: string | null;
     }[];
   };
 }
@@ -327,6 +336,8 @@ export function projectPatternSignals(
       rsRating,
       shadow: false,
       disposition: dispositionOf(patStatus),
+      trendGate: null,
+      legacyState: patStatus,
     });
     const chartPats = r.chartPat.primary
       ? [
@@ -353,6 +364,8 @@ export function projectPatternSignals(
         rsRating,
         shadow: false,
         disposition: dispositionOf(status),
+        trendGate: null,
+        legacyState: null,
       });
     });
     r.candle.signals.forEach((g, i) => {
@@ -373,6 +386,8 @@ export function projectPatternSignals(
         rsRating,
         shadow: false,
         disposition: "counted",
+        trendGate: null,
+        legacyState: null,
       });
     });
     (r.patternScan.entries ?? []).forEach((e, i) => {
@@ -393,6 +408,8 @@ export function projectPatternSignals(
         rsRating,
         shadow: true,
         disposition: dispositionOf(e.status5),
+        trendGate: e.trendGate ?? null,
+        legacyState: e.legacyState ?? null,
       });
     });
   }
@@ -415,6 +432,10 @@ export interface PatternSummary {
   confirmed: UnitCount;
   weak: UnitCount;
   similar: UnitCount;
+  /** VCP/cup invalidated + extended: summary partition must sum to
+   *  the universe (previously omitted -> cells summed to 514/518). */
+  patInvalidated: UnitCount;
+  patExtended: UnitCount;
   noSetup: UnitCount;
   patInsufficient: UnitCount;
   /** Stocks carrying >=1 candle signal （檔） vs the signals （訊號）:
@@ -470,6 +491,8 @@ export function summarizePatterns(
     confirmed: patWhere((s) => s.status === "confirmed"),
     weak: patWhere((s) => s.status === "weak_breakout"),
     similar: patWhere((s) => s.status === "similar_not_uptrend"),
+    patInvalidated: patWhere((s) => s.status === "invalidated"),
+    patExtended: patWhere((s) => s.status === "extended"),
     noSetup: patWhere((s) => s.status === "no_setup"),
     patInsufficient: patWhere((s) => s.status === "insufficient_data"),
     candleStocks: stockCount(candle.map((s) => s.symbol)),
@@ -504,6 +527,60 @@ export function summarizePatterns(
     v4Quarantined: unitCount(
       "訊號",
       v4.filter((s) => s.disposition === "quarantined").map((s) => s.id),
+    ),
+  };
+}
+
+// ---- VCP reconciliation (every VCP number, one derivation) ----------
+
+export interface VcpReconciliation {
+  /** Tile/summary/changes headline: pat active VCP stocks. */
+  active: UnitCount;
+  candidate: UnitCount;
+  weak: UnitCount;
+  confirmed: UnitCount;
+  similar: UnitCount;
+  invalidated: UnitCount;
+  /** All pat VCP stocks (active+similar+invalidated+extended). */
+  allPat: UnitCount;
+  /** Grid contract count: v4 daily VCP signals, quality >=0. */
+  gridDailyContract: UnitCount;
+  /** Grid display default: v4 daily VCP signals, quality >=60. */
+  gridDailyDisplay: UnitCount;
+  /** v4 daily VCP whose trend gate failed (similar_not_uptrend):
+   *  in grid status5 they read forming/just_breakout/extended. */
+  gridTrendGateFail: UnitCount;
+}
+
+/** Every VCP number on every surface, derived once. Tile, summary,
+ *  screener pat_type/pat_state, changes curr and grid VCP tile must
+ *  all be readable off this object; parity tests lock the identities
+ *  active=candidate+weak+confirmed and allPat=active+similar+
+ *  invalidated(+extended). Grid numbers are v4 shadow signals under
+ *  an explicit quality threshold — never the tile number. */
+export function reconcileVcp(signals: ProjectedSignal[]): VcpReconciliation {
+  const pat = signals.filter((s) => s.source === "pat" && s.family === "VCP");
+  const stocks = (pred: (s: ProjectedSignal) => boolean) =>
+    stockCount(pat.filter(pred).map((s) => s.symbol));
+  const grid = signals.filter(
+    (s) => s.source === "pattern_scan_v4" && s.pattern === "VCP" &&
+      s.timeframe === "daily",
+  );
+  const gridCount = (pred: (s: ProjectedSignal) => boolean) =>
+    unitCount("訊號", grid.filter(pred).map((s) => s.id));
+  return {
+    active: stocks((s) => isActivePatState(s.status)),
+    candidate: stocks((s) => s.status === "candidate"),
+    weak: stocks((s) => s.status === "weak_breakout"),
+    confirmed: stocks((s) => s.status === "confirmed"),
+    similar: stocks((s) => s.status === "similar_not_uptrend"),
+    invalidated: stocks((s) => s.status === "invalidated"),
+    allPat: stockCount(pat.map((s) => s.symbol)),
+    gridDailyContract: gridCount(() => true),
+    gridDailyDisplay: gridCount((s) => (s.quality ?? 0) >= 60),
+    gridTrendGateFail: gridCount(
+      (s) => s.trendGate === "similar_not_uptrend" ||
+        s.legacyState === "similar_not_uptrend",
     ),
   };
 }

@@ -603,6 +603,7 @@ def pattern_entry(x):
         "timeframe": x.get("timeframe"), "rr": rr.get("rr"),
         "rrStatus": rr.get("status"), "rrReason": rr.get("reason"),
         "entry": round(rr["entry"], 4) if rr.get("entry") is not None else None,
+        "trendGate": x.get("trend_gate"), "legacyState": x.get("legacy_state"),
         "riskPct": round(rr["risk_pct"], 3) if rr.get("risk_pct") is not None else None,
         "rewardPct": round(rr["reward_pct"], 3) if rr.get("reward_pct") is not None else None,
     }

@@ -7,7 +7,7 @@ import { InfoButton } from "./dialog";
 // drilldown level detail (entry/stop/target), never the counts.
 import {
   PATTERN_SCAN_V4, PS_STATUS_ZH, PS_TIMEFRAME_ZH, formatCount,
-  projectPatternGrid, summarizePatterns,
+  projectPatternGrid, reconcileVcp, summarizePatterns,
   type ProjectedSignal, type PsStatus,
 } from "./pattern-projection";
 
@@ -370,6 +370,12 @@ export function PatternScanCard({
                   清除
                 </button>
               </h3>
+              {pattern === "VCP" && tf === "daily" && (() => { const v = reconcileVcp(signals); return (
+                <p className="mt-2 text-[12px] leading-relaxed tabular-nums text-[var(--dim)]">
+                  VCP 對數：上方總覽活躍 {formatCount(v.active)}（候選 {v.candidate.count} + 弱量 {v.weak.count} + 確認 {v.confirmed.count}，趨勢門檻已過）；
+                  呢度 grid 係 v4 shadow 日線訊號，合約 ≥0 共 {formatCount(v.gridDailyContract)}、現篩選顯示如上，
+                  含趨勢門檻未過 {formatCount(v.gridTrendGateFail)}（相似・非升勢，唔入活躍數）。
+                </p> ); })()}
               {d.stocks.length === 0 ? (
                 <p className="mt-2 text-sm text-[var(--dim)]">
                   呢個篩選下無股票（0 訊號照實顯示，唔隱藏形態）。
@@ -393,6 +399,9 @@ export function PatternScanCard({
                             {STATUS5_ZH[p.status5] ?? p.status5}
                             {p.status5 === "expired"
                               ? ` · ${PATTERN_SCAN_V4.quarantineLabel}`
+                              : ""}
+                            {p.trendGate === "similar_not_uptrend"
+                              ? " · 趨勢門檻未過（相似・非升勢）"
                               : ""}
                           </span>
                           <span className="text-[var(--dim)]">相似度 {p.quality}</span>
@@ -448,6 +457,7 @@ function PatternRow({ p, badge }: { p: PatternEntry; badge?: string }) {
         <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--accent)]">
           {STATUS5_ZH[p.status5] ?? p.status5}
           {p.status5 === "expired" ? ` · ${PATTERN_SCAN_V4.quarantineLabel}` : ""}
+          {p.trendGate === "similar_not_uptrend" ? " · 趨勢門檻未過" : ""}
         </span>
         <span className="tabular-nums text-[var(--dim)]">相似度 {p.quality}</span>
         <span className="ml-auto text-[15px] font-extrabold tabular-nums text-[var(--accent)]">

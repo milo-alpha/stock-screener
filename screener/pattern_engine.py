@@ -154,7 +154,8 @@ def _unify_vcp_cup(pat, timeframe):
             "quality_components": pat.get("quality_components"),
             "quality_basis": pat.get("quality_basis"),
             "breakout_age_bars": pat.get("breakout_age_bars"),
-            "rr": pat.get("rr"), "legacy_state": pat.get("state")}
+            "rr": pat.get("rr"), "legacy_state": pat.get("state"),
+            "trend_gate": pat.get("trend_gate")}
 
 
 def select_best(patterns):

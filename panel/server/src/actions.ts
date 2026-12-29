@@ -138,6 +138,8 @@ const patternEntrySchema = z.object({
   entry: z.number().nullable(),
   riskPct: z.number().nullable(),
   rewardPct: z.number().nullable(),
+  trendGate: z.string().nullable().optional(),
+  legacyState: z.string().nullable().optional(),
 });
 
 const stockSchema = z.object({
@@ -375,7 +377,7 @@ const stockSchema = z.object({
   }),
   // Pattern Scan RR summary (daily/weekly/monthly engine, asOf
   // 2026-12-21): bestActive = active pattern with known RR ranked
-  // status -> quality -> RR (495/518 stocks); bestRr = max-RR active
+  // status -> quality -> RR (489/518 stocks); bestRr = max-RR active
   // pattern separately. Both null + unknownReason for 25 stocks with
   // no active pattern carrying a known RR — unknown, never zero.
   patternScan: z.object({
@@ -397,6 +399,8 @@ const stockSchema = z.object({
         rr: z.number().nullable(),
         rrReason: z.string().nullable(),
         distPct: z.number().nullable(),
+        trendGate: z.string().nullable(),
+        legacyState: z.string().nullable(),
       }),
     ),
   }),
@@ -2290,7 +2294,7 @@ async function listCompare(
 export const Actions = {
   getScan: defineAction({
     description:
-      `Returns the embedded scan snapshot (asOf 2026-12-21, 518 stocks: union of S&P 500, NASDAQ-100 and Dow Jones constituents with per-stock index membership; RS ranked within the union pool, Minervini, CAN SLIM, VCP/cup patterns, candlestick signals, chart patterns, S modes, volume ratio, 8-K flag, plus a self-computed descriptive structure summary per stock: Horizontal S/R nearest zones, TL trendlines, Multiple Top/Bottom pilot, Channel direction; plus SEC 13F QoQ comparable-panel manager count per stock as primary institutional evidence, 2026Q2->Q3, institutional ledger coverage 517/518 with I v1 ENFORCED ledger pass ${I_SHADOW_SUMMARY.pass}/fail ${I_SHADOW_SUMMARY.fail}/unknown ${I_SHADOW_SUMMARY.unknown}, current pool ${I_CURRENT_POOL.pass}/${I_CURRENT_POOL.fail}/${I_CURRENT_POOL.unknown} (ANT/MDLN joined the scan pool 2026-12-22 and are 13F-unknown per stock); the I v1 outcome IS the official CAN SLIM I in rules.I/group/status, unknown never coerced; enforced 2026-12-22 by operator decision with promotion gate UNMET (1/2 quarter pairs, 0/2 scheduled candidates), not a gate pass) plus per-stock Pattern Scan RR summary (bestActive/bestRr with entry/stop/target, descriptive level arithmetic not advice, quality is geometric fit not probability; 495/518 have a best active, 23 unknown with reason) plus sentiment (CNN Fear & Greed primary, replica v4 fallback, VIX, breadth) and rankings.`,
+      `Returns the embedded scan snapshot (asOf 2026-12-21, 518 stocks: union of S&P 500, NASDAQ-100 and Dow Jones constituents with per-stock index membership; RS ranked within the union pool, Minervini, CAN SLIM, VCP/cup patterns, candlestick signals, chart patterns, S modes, volume ratio, 8-K flag, plus a self-computed descriptive structure summary per stock: Horizontal S/R nearest zones, TL trendlines, Multiple Top/Bottom pilot, Channel direction; plus SEC 13F QoQ comparable-panel manager count per stock as primary institutional evidence, 2026Q2->Q3, institutional ledger coverage 517/518 with I v1 ENFORCED ledger pass ${I_SHADOW_SUMMARY.pass}/fail ${I_SHADOW_SUMMARY.fail}/unknown ${I_SHADOW_SUMMARY.unknown}, current pool ${I_CURRENT_POOL.pass}/${I_CURRENT_POOL.fail}/${I_CURRENT_POOL.unknown} (ANT/MDLN joined the scan pool 2026-12-22 and are 13F-unknown per stock); the I v1 outcome IS the official CAN SLIM I in rules.I/group/status, unknown never coerced; enforced 2026-12-22 by operator decision with promotion gate UNMET (1/2 quarter pairs, 0/2 scheduled candidates), not a gate pass) plus per-stock Pattern Scan RR summary (bestActive/bestRr with entry/stop/target, descriptive level arithmetic not advice, quality is geometric fit not probability; 489/518 have a best active, 29 unknown with reason) plus sentiment (CNN Fear & Greed primary, replica v4 fallback, VIX, breadth) and rankings.`,
     request: z.object({}),
     response: scanResponse,
     async handler(): Promise<z.infer<typeof scanResponse>> {

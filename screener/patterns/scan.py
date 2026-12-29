@@ -92,6 +92,7 @@ def evaluate_pattern(df, trend_ok, timeframe="daily"):
                              (len(df) - 1) - c["pivot_confirm_idx"])
     entry = c["pivot"] if status5 == "forming" else close
     out.update(raw_state=raw, status=status5, direction="bullish",
+               trend_gate=("pass" if trend_ok else "similar_not_uptrend"),
                trigger=round(c["pivot"], 4),
                target=round(c["target"], 4) if c.get("target") else None,
                quality_score=q, quality_components=qcomp,

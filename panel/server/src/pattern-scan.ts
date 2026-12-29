@@ -41,6 +41,8 @@ export interface PatternEntry {
   entry: number | null;
   riskPct: number | null;
   rewardPct: number | null;
+  trendGate?: string | null;
+  legacyState?: string | null;
 }
 
 interface PatternRow {
@@ -161,6 +163,8 @@ export interface PatternEntrySlim {
   rr: number | null;
   rrReason: string | null;
   distPct: number | null;
+  trendGate: string | null;
+  legacyState: string | null;
 }
 
 export function patternEntriesFor(symbol: string): PatternEntrySlim[] {
@@ -178,6 +182,8 @@ export function patternEntriesFor(symbol: string): PatternEntrySlim[] {
         rr: p.rr,
         rrReason: p.rrReason,
         distPct: p.distPct,
+        trendGate: p.trendGate ?? null,
+        legacyState: p.legacyState ?? null,
       });
     }
   }

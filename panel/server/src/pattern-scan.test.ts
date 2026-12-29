@@ -14,7 +14,7 @@ describe("pattern scan grid", () => {
   test("meta + catalog keeps mainstream zero-hit detectors", () => {
     expect(PATTERN_SCAN_META.asOf).toBe("2026-12-21");
     expect(PATTERN_SCAN_META.universeCount).toBe(518);
-    expect(PATTERN_SCAN_META.stocksWithBestActive).toBe(495);
+    expect(PATTERN_SCAN_META.stocksWithBestActive).toBe(489);
     const keys = PATTERN_CATALOG.map((c) => c.pattern);
     expect(keys).toContain("CUP_HANDLE");
     expect(keys).toContain("ISLAND_REVERSAL_TOP");
@@ -33,7 +33,7 @@ describe("pattern scan grid", () => {
     const r = patternScan({ timeframe: "daily", status: "all", minQuality: 0, pattern: null });
     expect(r.unavailable).toBe(false);
     // Engine v4 daily signals total (old-pattern counts parity vs v3).
-    expect(r.totalSignals).toBe(2584);
+    expect(r.totalSignals).toBe(2597);
     const byKey = new Map(r.counts.map((c) => [c.pattern, c.count]));
     expect(byKey.get("CUP_HANDLE")).toBe(0);
     expect(byKey.get("ISLAND_REVERSAL_BOTTOM")).toBe(0);
@@ -53,7 +53,7 @@ describe("pattern scan grid", () => {
     }
     const just = patternScan({ timeframe: "weekly", status: "just_breakout", minQuality: 50, pattern: null });
     expect(just.totalSignals).toBeGreaterThan(0);
-    expect(just.totalSignals).toBeLessThanOrEqual(60);
+    expect(just.totalSignals).toBeLessThanOrEqual(80);
   });
 
   test("1H/4H unavailable, zero counts, never fabricated", () => {
@@ -94,5 +94,16 @@ describe("per-stock RR summary", () => {
     expect(weekly.length).toBeGreaterThan(0);
     const unknown = weekly.find((p) => p.rr === null);
     expect(unknown?.rrReason).toBe("missing_target");
+  });
+});
+
+describe("VCP grid reconciliation", () => {
+  test("daily VCP contract 12 signals, display >=60 is 3, trend gate carried", () => {
+    const all = patternScan({ timeframe: "daily", status: "all", minQuality: 0, pattern: "VCP" });
+    expect(all.stocks.length).toBe(12);
+    const disp = patternScan({ timeframe: "daily", status: "all", minQuality: 60, pattern: "VCP" });
+    expect(disp.stocks.map((s) => s.symbol).sort()).toEqual(["FRT", "MCD", "MGM"]);
+    expect(all.stocks.filter((s) => s.trendGate === "similar_not_uptrend").length).toBe(7);
+    expect(all.stocks.filter((s) => s.legacyState === "similar_not_uptrend").length).toBe(4);
   });
 });

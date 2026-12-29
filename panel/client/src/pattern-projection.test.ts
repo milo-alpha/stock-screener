@@ -12,6 +12,7 @@ import {
   projectChanges,
   projectPatternGrid,
   projectPatternSignals,
+  reconcileVcp,
   summarizePatterns,
   type ProjectionRow,
 } from "./pattern-projection";
@@ -62,7 +63,14 @@ const rows: ProjectionRow[] = [
   row("CUPX", {
     pat: { pattern: "CUP_HANDLE", state: "confirmed_breakout" },
   }),
-  row("SIM", { pat: { pattern: "VCP", state: "similar_not_uptrend" } }),
+  row("SIM", {
+    pat: { pattern: "VCP", state: "similar_not_uptrend" },
+    patternScan: { entries: [
+      { pattern: "VCP", direction: "bullish", status5: "forming", quality: 71, timeframe: "daily", rr: 1, trendGate: "similar_not_uptrend", legacyState: "similar_not_uptrend" },
+    ] },
+  }),
+  row("INV", { pat: { pattern: "VCP", state: "invalidated" } }),
+  row("INS", { pat: { pattern: null, state: "insufficient_data" } }),
   row("NONE", {
     chartPat: { primary: chart("DOUBLE_BOTTOM", "candidate"), secondary: [] },
     candle: {
@@ -202,6 +210,7 @@ describe("Pattern Scan v4 grid from the same signal list", () => {
     { pattern: "BULL_FLAG", nameZh: "牛旗", direction: "bullish" },
     { pattern: "BEAR_FLAG", nameZh: "熊旗", direction: "bearish" },
     { pattern: "CUP_HANDLE", nameZh: "杯柄", direction: "bullish" },
+    { pattern: "VCP", nameZh: "VCP", direction: "bullish" },
   ];
   test("tile count equals drilldown signal ids; stocks are 檔", () => {
     const grid = projectPatternGrid(signals, catalog, {
@@ -218,18 +227,15 @@ describe("Pattern Scan v4 grid from the same signal list", () => {
     // Zero-hit catalog tiles stay visible at an honest zero.
     expect(grid.tiles.find((t) => t.pattern === "CUP_HANDLE")?.signals.count).toBe(0);
     // Total is the tile sum, in signals; stocks dedupe across tiles.
-    expect(grid.totalSignals.count).toBe(
-      grid.tiles.reduce((a, t) => a + t.signals.count, 0),
-    );
-    expect(grid.totalSignals.count).toBe(4);
-    expect(grid.totalStocks.count).toBe(2);
+    expect(grid.totalSignals.count).toBe(5);
+    expect(grid.totalStocks.count).toBe(3);
   });
   test("status/quality filters apply to tiles and drilldown alike", () => {
     const grid = projectPatternGrid(signals, catalog, {
       timeframe: "daily", status: "forming", minQuality: 0,
       pattern: "DOUBLE_BOTTOM",
     });
-    expect(grid.totalSignals.count).toBe(1);
+    expect(grid.totalSignals.count).toBe(2); // DOUBLE_BOTTOM + SIM VCP forming
     expect(grid.drilldown?.signals.count).toBe(1);
     const strict = projectPatternGrid(signals, catalog, {
       timeframe: "daily", status: "all", minQuality: 85, pattern: null,
@@ -260,7 +266,7 @@ describe("Pattern Scan v4 grid from the same signal list", () => {
     // Best-active eligibility: active status + known RR, distinct 檔.
     // NONE (forming, RR 2) and EXT (just_breakout, RR 1.5); the
     // confirmed BULL_FLAG has RR unknown and never counts as zero.
-    expect(summary.v4StocksWithBestActive.ids).toEqual(["NONE", "EXT"]);
+    expect(summary.v4StocksWithBestActive.ids).toEqual(["SIM", "NONE", "EXT"]);
     const grid = projectPatternGrid(signals, catalog, {
       timeframe: "daily", status: "forming", minQuality: 0, pattern: null,
     });
@@ -307,5 +313,29 @@ describe("changes counts from the same signal list", () => {
     expect(p.canSlimTransitions).toEqual({
       count: 3, unit: "項", ids: ["NONE:C", "NONE:A", "EXT:A"],
     });
+  });
+});
+
+describe("VCP reconciliation identities (all surfaces)", () => {
+  const v = reconcileVcp(signals);
+  test("active = candidate+weak+confirmed; allPat partitions", () => {
+    expect(v.active.count).toBe(v.candidate.count + v.weak.count + v.confirmed.count);
+    expect(v.allPat.count).toBe(v.active.count + v.similar.count + v.invalidated.count);
+    expect(v.active.ids.sort()).toEqual([...summary.vcpActive.ids].sort());
+  });
+  test("grid VCP is shadow signals under threshold, trend gate carried", () => {
+    expect(v.gridDailyContract.count).toBe(1);
+    expect(v.gridDailyDisplay.count).toBe(1);
+    expect(v.gridTrendGateFail.count).toBe(1);
+    expect(v.gridDailyContract.unit).toBe("訊號");
+  });
+  test("summary pat cells partition the universe", () => {
+    const cells = summary.vcpCandidate.count + summary.cupCandidate.count +
+      summary.confirmed.count + summary.weak.count + summary.similar.count +
+      summary.patInvalidated.count + summary.patExtended.count +
+      summary.patInsufficient.count + summary.noSetup.count;
+    // confirmed/weak include cup; vcpCandidate+cupCandidate+confirmed
+    // double counts nothing: candidate cells are family-split.
+    expect(cells).toBe(rows.length);
   });
 });

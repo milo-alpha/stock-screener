@@ -22,8 +22,8 @@ Every pattern count, on every surface, is identified by all of:
 
 Worked units on the embedded snapshot (asOf 2026-12-21, 518 stocks):
 legacy chartPat = 826 signals, 431 stocks with a primary. Pattern-scan
-daily = 2,584 signals at `min_quality=0`; 2,427 at quality ≥60 — the
-157 difference is a filter, and any surface showing 2,427 must say so.
+daily = 2,597 signals at `min_quality=0`; 2,439 at quality ≥60 — the
+158 difference is a filter, and any surface showing 2,439 must say so.
 
 ## Catalog mapping: chartPat v2 (17 types) → v4 registry (65)
 
